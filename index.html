@@ -4592,6 +4592,124 @@ function fnv1aHash(str) {
     return (h >>> 0).toString(16);
 }
 
+const _hF64 = new Float64Array(1);
+const _hU32 = new Uint32Array(_hF64.buffer);
+function _hashMixF64(hp, x) {
+    _hF64[0] = x === 0 ? 0 : x;
+    const lo = _hU32[0], hi = _hU32[1];
+    hp[0] = Math.imul(hp[0] ^ lo, 0x01000193) >>> 0;
+    hp[0] = Math.imul(hp[0] ^ hi, 0x01000193) >>> 0;
+    hp[1] = Math.imul(hp[1] ^ hi ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
+    hp[1] = Math.imul(hp[1] ^ lo, 0xc2b2ae35) >>> 0;
+}
+function _hashMixI32(hp, v) {
+    const u = v >>> 0;
+    hp[0] = Math.imul(hp[0] ^ u, 0x01000193) >>> 0;
+    hp[1] = Math.imul(hp[1] ^ u ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
+}
+function hashPtsExact(pts) {
+    const n = pts ? pts.length : 0;
+    const hp = [0x811c9dc5, 0x811c9dc5];
+    _hashMixI32(hp, n);
+    for (let i = 0; i < n; i++) {
+        _hashMixF64(hp, pts[i][0]);
+        _hashMixF64(hp, pts[i][1]);
+    }
+    return `${n}_${hp[0].toString(16)}_${hp[1].toString(16)}`;
+}
+function hashBeziersExact(segs) {
+    const n = segs ? segs.length : 0;
+    const hp = [0x811c9dc5, 0x811c9dc5];
+    _hashMixI32(hp, n);
+    for (let i = 0; i < n; i++) {
+        const b = segs[i];
+        for (let k = 0; k < 4; k++) { _hashMixF64(hp, b[k][0]); _hashMixF64(hp, b[k][1]); }
+    }
+    return `${n}_${hp[0].toString(16)}_${hp[1].toString(16)}`;
+}
+function hashStrokeGeomExact(st) {
+    const pts = st.pts, n = pts ? pts.length : 0;
+    const bm = st.bridgeMask, pr = st.priorMode;
+    const hp = [0x811c9dc5, 0x811c9dc5];
+    _hashMixI32(hp, n);
+    _hashMixI32(hp, st.closed ? 1 : 0);
+    for (let i = 0; i < n; i++) {
+        _hashMixF64(hp, pts[i][0]);
+        _hashMixF64(hp, pts[i][1]);
+        _hashMixI32(hp, ((bm && bm[i] ? 1 : 0) << 2) | ((pr ? (pr[i] + 1) : 1) & 3));
+    }
+    return `${n}_${st.closed ? 1 : 0}_${hp[0].toString(16)}_${hp[1].toString(16)}`;
+}
+function strokeGeomEquals(cached, st) {
+    if (cached.srcClosed !== !!st.closed) return false;
+    const a = cached.srcPts, b = st.pts;
+    if (a.length !== b.length) return false;
+    const am = cached.srcMask, bm = st.bridgeMask, ap = cached.srcPrior, bp = st.priorMode;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1]) return false;
+        if ((am[i] ? 1 : 0) !== (bm[i] ? 1 : 0)) return false;
+        if (ap[i] !== bp[i]) return false;
+    }
+    return true;
+}
+function hashCornersAndWindows(fc, sw) {
+    const n1 = fc ? fc.length : 0, n2 = sw ? sw.length : 0;
+    if (n1 === 0 && n2 === 0) return '0';
+    const hp = [0x811c9dc5, 0x811c9dc5];
+    _hashMixI32(hp, n1); _hashMixI32(hp, n2);
+    for (let i = 0; i < n1; i++) { _hashMixF64(hp, fc[i][0]); _hashMixF64(hp, fc[i][1]); }
+    for (let i = 0; i < n2; i++) { _hashMixF64(hp, sw[i][0]); _hashMixF64(hp, sw[i][1]); _hashMixF64(hp, sw[i][2]); }
+    return `${n1}_${n2}_${hp[0].toString(16)}_${hp[1].toString(16)}`;
+}
+function lruSet(map, key, val, maxSize) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    if (map.size > maxSize) {
+        const firstKey = map.keys().next().value;
+        map.delete(firstKey);
+    }
+}
+function computePolylineBBox(pts) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
+        const x = pts[i][0], y = pts[i][1];
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    return [minX, minY, maxX, maxY];
+}
+function expandBBoxPt(box, x, y) {
+    if (!box) return;
+    if (x < box[0]) box[0] = x; if (y < box[1]) box[1] = y;
+    if (x > box[2]) box[2] = x; if (y > box[3]) box[3] = y;
+}
+function expandBBoxRect(box, minX, minY, maxX, maxY) {
+    if (!box) return;
+    if (minX < box[0]) box[0] = minX; if (minY < box[1]) box[1] = minY;
+    if (maxX > box[2]) box[2] = maxX; if (maxY > box[3]) box[3] = maxY;
+}
+function filterBreakZonesByBox(breakZones, minX, minY, maxX, maxY) {
+    if (!breakZones || breakZones.length === 0 || minX > maxX || minY > maxY) return null;
+    let out = null;
+    for (let i = 0; i < breakZones.length; i++) {
+        const b = breakZones[i], r = b[2];
+        if (b[0] + r >= minX && b[0] - r <= maxX && b[1] + r >= minY && b[1] - r <= maxY) {
+            if (!out) out = [];
+            out.push(b);
+        }
+    }
+    return out;
+}
+function breakZonesSig(bz) {
+    if (!bz || bz.length === 0) return '0';
+    const hp = [0x811c9dc5, 0x811c9dc5];
+    _hashMixI32(hp, bz.length);
+    for (let i = 0; i < bz.length; i++) {
+        _hashMixF64(hp, bz[i][0]); _hashMixF64(hp, bz[i][1]); _hashMixF64(hp, bz[i][2]);
+    }
+    return `${bz.length}_${hp[0].toString(16)}_${hp[1].toString(16)}`;
+}
+
 function solveLinear(A_in, b_in) {
     const n = b_in.length;
     const A = new Array(n);
@@ -7943,14 +8061,30 @@ function disentangleCrossingsPreSnap(nodes, edges, nodeRadii, edt2, fg2Raw, ridg
     return { strokeObjs, junctionInfo };
 }
 
-function traceSe2ElasticaGeodesic(pStart, tStart, pGoal, tGoalIn, zDirVol, nZ, W, H, maxLen = 110, stepPx = 1.6, maxExp = 8000, breakZones = null) {
+function traceSe2ElasticaGeodesic(pStart, tStart, pGoal, tGoalIn, zDirVol, nZ, W, H, maxLen = 110, stepPx = 1.6, maxExp = 8000, breakZones = null, se2GeoCache = null) {
+    const chord = hypot(pGoal[0] - pStart[0], pGoal[1] - pStart[1]), pad = Math.max(30.0, 0.55 * chord);
+    const xmin = Math.max(2, Math.min(pStart[0], pGoal[0]) - pad), xmax = Math.min(W - 3, Math.max(pStart[0], pGoal[0]) + pad);
+    const ymin = Math.max(2, Math.min(pStart[1], pGoal[1]) - pad), ymax = Math.min(H - 3, Math.max(pStart[1], pGoal[1]) + pad);
+    const localBreaks = filterBreakZonesByBox(breakZones, xmin, ymin, xmax, ymax);
+    let geoKey = null;
+    if (se2GeoCache) {
+        const hp = [0x811c9dc5, 0x811c9dc5];
+        _hashMixF64(hp, pStart[0]); _hashMixF64(hp, pStart[1]);
+        _hashMixF64(hp, tStart[0]); _hashMixF64(hp, tStart[1]);
+        _hashMixF64(hp, pGoal[0]);  _hashMixF64(hp, pGoal[1]);
+        _hashMixF64(hp, tGoalIn[0]); _hashMixF64(hp, tGoalIn[1]);
+        _hashMixF64(hp, maxLen); _hashMixF64(hp, stepPx); _hashMixI32(hp, maxExp);
+        geoKey = `${hp[0].toString(16)}_${hp[1].toString(16)}|${breakZonesSig(localBreaks)}`;
+        if (se2GeoCache.has(geoKey)) {
+            const hit = se2GeoCache.get(geoKey);
+            if (!hit) return null;
+            return { ...hit, pts: hit.pts.map(p => [p[0], p[1]]) };
+        }
+    }
     const nH = 32, dth = (2 * Math.PI) / nH, cosL = new Float64Array(nH), sinL = new Float64Array(nH), zBinLut = new Int32Array(nH);
     for (let h = 0; h < nH; h++) { cosL[h] = Math.cos(h * dth); sinL[h] = Math.sin(h * dth); zBinLut[h] = Math.round(((h % (nH >> 1)) * nZ) / (nH >> 1)) % nZ; }
     const angToH = (vx, vy) => { let a = Math.atan2(vy, vx); if (a < 0) a += 2 * Math.PI; return Math.round(a / dth) % nH; };
     const h0 = angToH(tStart[0], tStart[1]), hg = angToH(tGoalIn[0], tGoalIn[1]);
-    const chord = hypot(pGoal[0] - pStart[0], pGoal[1] - pStart[1]), pad = Math.max(30.0, 0.55 * chord);
-    const xmin = Math.max(2, Math.min(pStart[0], pGoal[0]) - pad), xmax = Math.min(W - 3, Math.max(pStart[0], pGoal[0]) + pad);
-    const ymin = Math.max(2, Math.min(pStart[1], pGoal[1]) - pad), ymax = Math.min(H - 3, Math.max(pStart[1], pGoal[1]) + pad);
     const invCell = 1.0 / stepPx, keyOf = (x, y, h) => ((Math.round(x * invCell) * 4096 + Math.round(y * invCell)) * 64) + h;
     const minCPerPx = 0.15, startK = keyOf(pStart[0], pStart[1], h0);
     const gCost = new Map([[startK, 0]]), posMap = new Map([[startK, [pStart[0], pStart[1], 0]]]), parent = new Map(), pq = new MinHeap();
@@ -7971,7 +8105,7 @@ function traceSe2ElasticaGeodesic(pStart, tStart, pGoal, tGoalIn, zDirVol, nZ, W
         for (let s = 0; s < 5; s++) {
             const nh = (h + steers[s][0] + nH) % nH, nx = x + stepPx * cosL[nh], ny = y + stepPx * sinL[nh];
             if (nx < xmin || nx > xmax || ny < ymin || ny > ymax) continue;
-            if (breakZones && breakZones.length > 0 && segIntersectsBreakZones(x, y, nx, ny, breakZones)) continue;
+            if (localBreaks && segIntersectsBreakZones(x, y, nx, ny, localBreaks)) continue;
             const zv = zDirVol[zBinLut[nh]][clamp(Math.round(0.5 * (y + ny)), 0, H - 1) * W + clamp(Math.round(0.5 * (x + nx)), 0, W - 1)];
             const ng = gCur + stepPx * (1.15 - 1.00 * clamp(zv / 4.0, 0, 1)) + steers[s][1], nk = keyOf(nx, ny, nh);
             if (ng < (gCost.get(nk) ?? 1e9)) {
@@ -7980,7 +8114,10 @@ function traceSe2ElasticaGeodesic(pStart, tStart, pGoal, tGoalIn, zDirVol, nZ, W
             }
         }
     }
-    if (bestGoalK < 0) return null;
+    if (bestGoalK < 0) {
+        if (se2GeoCache) lruSet(se2GeoCache, geoKey, null, 4096);
+        return null;
+    }
     const rawChain = []; let cur = bestGoalK;
     while (parent.has(cur)) { const [cx, cy] = posMap.get(cur); rawChain.push([cx, cy]); cur = parent.get(cur); }
     rawChain.push([pStart[0], pStart[1]]); rawChain.reverse();
@@ -7988,7 +8125,11 @@ function traceSe2ElasticaGeodesic(pStart, tStart, pGoal, tGoalIn, zDirVol, nZ, W
     let arr = rawChain;
     if (arr.length >= 5) arr = arr.concat(hermiteBridge(arr[arr.length - 1], estimateTerminalDirCurv(arr, true, 6.0).tOut, pGoal, tGoalIn, 0.5).slice(1));
     else arr.push([pGoal[0], pGoal[1]]);
-    let rpts = resamplePolyline(arr, 0.5); if (rpts.length < 8) return null;
+    let rpts = resamplePolyline(arr, 0.5);
+    if (rpts.length < 8) {
+        if (se2GeoCache) lruSet(se2GeoCache, geoKey, null, 4096);
+        return null;
+    }
     const win = Math.min(15, rpts.length % 2 === 1 ? rpts.length : rpts.length - 1);
     if (win >= 7) {
         const xs = new Float64Array(rpts.length), ys = new Float64Array(rpts.length);
@@ -8008,11 +8149,18 @@ function traceSe2ElasticaGeodesic(pStart, tStart, pGoal, tGoalIn, zDirVol, nZ, W
     }
     zProf.sort((a, b) => a - b);
     const arcLen = polylineLength(rpts);
-    return { pts: rpts, len: arcLen, meanZ: sumZ / Math.max(zProf.length, 1), p25Z: zProf[Math.floor(0.25 * (zProf.length - 1))] || 0, fracZ15: cnt15 / Math.max(zProf.length, 1), costPerPx: bestGoalCost / Math.max(arcLen, 1.0) };
+    const outRes = { pts: rpts, len: arcLen, meanZ: sumZ / Math.max(zProf.length, 1), p25Z: zProf[Math.floor(0.25 * (zProf.length - 1))] || 0, fracZ15: cnt15 / Math.max(zProf.length, 1), costPerPx: bestGoalCost / Math.max(arcLen, 1.0) };
+    if (se2GeoCache) lruSet(se2GeoCache, geoKey, { ...outRes, pts: rpts.map(p => [p[0], p[1]]) }, 4096);
+    return outRes;
 }
 
-function applyEndpointSnapBridging(baseStrokes, tier0, cfg, breakZones = null) {
-    let strokeObjs = baseStrokes.map(cloneStrokeObj);
+function applyEndpointSnapBridging(baseStrokes, tier0, cfg, breakZones = null, se2GeoCache = null) {
+    let strokeObjs = baseStrokes.map(st => ({ ...st, _t0: null, _t1: null }));
+    const getTerm7 = (st, isEnd) => {
+        if (isEnd) { if (!st._t1) st._t1 = estimateTerminalDirCurv(st.pts, true, 7.0).tOut; return st._t1; }
+        if (!st._t0) st._t0 = estimateTerminalDirCurv(st.pts, false, 7.0).tOut;
+        return st._t0;
+    };
     const { fg2Raw, ridge2, mask2, edt2, W, H, W2, H2, S, roughPaper } = tier0;
 
     // Stage 3C: Exact v25.py Faint / Dashed Hairline & Guided-to-Auto Seamless Splicing
@@ -8023,8 +8171,8 @@ function applyEndpointSnapBridging(baseStrokes, tier0, cfg, breakZones = null) {
         for (let si = 0; si < strokeObjs.length; si++) {
             const st = strokeObjs[si], pts = st.pts;
             if (st.closed || pts.length < 4 || hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 1.5) continue;
-            ends.push({ si, isEnd: false, p: pts[0], t: estimateTerminalDirCurv(pts, false, 7.0).tOut, isGuided: st.isGuided });
-            ends.push({ si, isEnd: true, p: pts[pts.length - 1], t: estimateTerminalDirCurv(pts, true, 7.0).tOut, isGuided: st.isGuided });
+            ends.push({ si, isEnd: false, p: pts[0], t: getTerm7(st, false), isGuided: st.isGuided });
+            ends.push({ si, isEnd: true, p: pts[pts.length - 1], t: getTerm7(st, true), isGuided: st.isGuided });
         }
         if (ends.length < 2) break;
         const sh = new SpatialHash2D(maxD); for (let i = 0; i < ends.length; i++) sh.add(ends[i].p[0], ends[i].p[1], i);
@@ -8152,11 +8300,11 @@ function applyEndpointSnapBridging(baseStrokes, tier0, cfg, breakZones = null) {
             if (isEnd) {
                 const brM = br.slice(1), outP = tr.pts.concat(brM), outM = new Uint8Array(outP.length); outM.set(tr.mask); outM.fill(1, tr.mask.length);
                 const outPr = new Int8Array(outP.length); outPr.set(tr.prior);
-                st.pts = outP; st.bridgeMask = outM; st.priorMode = outPr; st.endJunc = false;
+                st.pts = outP; st.bridgeMask = outM; st.priorMode = outPr; st.endJunc = false; st._t0 = null; st._t1 = null;
             } else {
                 const brR = br.slice().reverse().slice(0, -1), outP = brR.concat(tr.pts), outM = new Uint8Array(outP.length); outM.fill(1, 0, brR.length); outM.set(tr.mask, brR.length);
                 const outPr = new Int8Array(outP.length); outPr.set(tr.prior, brR.length);
-                st.pts = outP; st.bridgeMask = outM; st.priorMode = outPr; st.startJunc = false;
+                st.pts = outP; st.bridgeMask = outM; st.priorMode = outPr; st.startJunc = false; st._t0 = null; st._t1 = null;
             }
         }
     }
@@ -8169,8 +8317,8 @@ function applyEndpointSnapBridging(baseStrokes, tier0, cfg, breakZones = null) {
             for (let si = 0; si < strokeObjs.length; si++) {
                 const st = strokeObjs[si], pts = st.pts;
                 if (st.closed || pts.length < 16 || hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 2.0) continue;
-                ends.push({ si, isEnd: false, p: pts[0], t: estimateTerminalDirCurv(pts, false, 7.0).tOut });
-                ends.push({ si, isEnd: true, p: pts[pts.length - 1], t: estimateTerminalDirCurv(pts, true, 7.0).tOut });
+                ends.push({ si, isEnd: false, p: pts[0], t: getTerm7(st, false) });
+                ends.push({ si, isEnd: true, p: pts[pts.length - 1], t: getTerm7(st, true) });
             }
             if (ends.length < 2) break;
             const sh = new SpatialHash2D(maxChord); for (let i = 0; i < ends.length; i++) sh.add(ends[i].p[0], ends[i].p[1], i);
@@ -8197,8 +8345,8 @@ function applyEndpointSnapBridging(baseStrokes, tier0, cfg, breakZones = null) {
             for (let c = 0; c < Math.min(geoCands.length, 24); c++) {
                 const { ei, ej, chord } = geoCands[c];
                 const maxL = roughPaper ? Math.max(chord * 1.85, chord + 28.0) : Math.max(chord * 1.48, chord + 18.0);
-                let res = traceSe2ElasticaGeodesic(ei.p, ei.t, ej.p, [-ej.t[0], -ej.t[1]], tier0.zDirVol, tier0.nAngVol, W, H, maxL, 1.6, roughPaper ? 12000 : 5000, breakZones);
-                if (!res) { const rev = traceSe2ElasticaGeodesic(ej.p, ej.t, ei.p, [-ei.t[0], -ei.t[1]], tier0.zDirVol, tier0.nAngVol, W, H, maxL, 1.6, roughPaper ? 12000 : 5000, breakZones); if (rev) { rev.pts.reverse(); res = rev; } }
+                let res = traceSe2ElasticaGeodesic(ei.p, ei.t, ej.p, [-ej.t[0], -ej.t[1]], tier0.zDirVol, tier0.nAngVol, W, H, maxL, 1.6, roughPaper ? 12000 : 5000, breakZones, se2GeoCache);
+                if (!res) { const rev = traceSe2ElasticaGeodesic(ej.p, ej.t, ei.p, [-ei.t[0], -ei.t[1]], tier0.zDirVol, tier0.nAngVol, W, H, maxL, 1.6, roughPaper ? 12000 : 5000, breakZones, se2GeoCache); if (rev) { rev.pts.reverse(); res = rev; } }
                 if (!res || (breakZones && breakZones.length > 0 && polylineHitsBreakZones(res.pts, breakZones))) continue;
                 let okSnr = roughPaper ? (res.meanZ >= 2.25 && res.p25Z >= 1.25 && res.fracZ15 >= 0.68 && res.len <= Math.max(chord * 1.80, chord + 24.0)) : (res.meanZ >= 3.20 && res.p25Z >= 2.20 && res.fracZ15 >= 0.88 && res.len <= Math.max(chord * 1.42, chord + 16.0));
                 if (okSnr && !roughPaper) {
@@ -8291,24 +8439,34 @@ function polylineHitsBreakZones(pts, breakZones) {
 }
 
 function carveStrokesWithBreakZones(strokes, breakZones) {
-    if (!breakZones || breakZones.length === 0) return strokes.map(cloneStrokeObj);
+    if (!breakZones || breakZones.length === 0) return strokes.slice();
+    let bMinX = Infinity, bMinY = Infinity, bMaxX = -Infinity, bMaxY = -Infinity;
+    for (let i = 0; i < breakZones.length; i++) {
+        const b = breakZones[i], r = b[2];
+        if (b[0] - r < bMinX) bMinX = b[0] - r; if (b[1] - r < bMinY) bMinY = b[1] - r;
+        if (b[0] + r > bMaxX) bMaxX = b[0] + r; if (b[1] + r > bMaxY) bMaxY = b[1] + r;
+    }
     const out = [];
     for (const st of strokes) {
         const pts = st.pts;
         if (!pts || pts.length < 3) continue;
+        const [sMinX, sMinY, sMaxX, sMaxY] = computePolylineBBox(pts);
+        if (sMaxX < bMinX || sMinX > bMaxX || sMaxY < bMinY || sMinY > bMaxY) { out.push(st); continue; }
+        const localB = filterBreakZonesByBox(breakZones, sMinX, sMinY, sMaxX, sMaxY);
+        if (!localB) { out.push(st); continue; }
         const cut = new Uint8Array(pts.length);
         let anyCut = false;
         for (let k = 0; k < pts.length; k++) {
-            if (pointInBreakZones(pts[k][0], pts[k][1], breakZones)) { cut[k] = 1; anyCut = true; }
+            if (pointInBreakZones(pts[k][0], pts[k][1], localB)) { cut[k] = 1; anyCut = true; }
         }
         if (!anyCut) {
             for (let k = 0; k < pts.length - 1; k++) {
-                if (segIntersectsBreakZones(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1], breakZones)) {
+                if (segIntersectsBreakZones(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1], localB)) {
                     cut[k] = 1; cut[k + 1] = 1; anyCut = true;
                 }
             }
         }
-        if (!anyCut) { out.push(cloneStrokeObj(st)); continue; }
+        if (!anyCut) { out.push(st); continue; }
         let i = 0;
         while (i < pts.length) {
             if (cut[i]) { i++; continue; }
@@ -8423,8 +8581,8 @@ function buildSkelRoutingGraph(nodes, edges, nodeRadii, baseAutoStrokes, tier0, 
                         const d = polylineLength(sub);
                         if (d >= 1.5 && d <= 70.0) {
                             addedPairs.add(pairTag(u, v));
-                            adj[u].push({ to: v, cost: d * 1.15, isGap: true, sub });
-                            adj[v].push({ to: u, cost: d * 1.15, isGap: true, sub: sub.slice().reverse() });
+                            adj[u].push({ to: v, cost: d * 0.96, isGap: true, sub });
+                            adj[v].push({ to: u, cost: d * 0.96, isGap: true, sub: sub.slice().reverse() });
                         }
                     }
                 }
@@ -8462,13 +8620,14 @@ function buildSkelRoutingGraph(nodes, edges, nodeRadii, baseAutoStrokes, tier0, 
     return { verts, vRad, vIsJunc, adj, vHash };
 }
 
-function routeBranchOnSkeletonGraph(branchPts, segIsShade, skelGraph, guideTolW, startTight = false, endTight = false, breakZones = null) {
+function routeBranchOnSkeletonGraph(branchPts, segIsShade, skelGraph, guideTolW, startTight = false, endTight = false, breakZones = null, exploredBox = null) {
     if (!skelGraph || skelGraph.verts.length === 0 || branchPts.length < 2) return null;
     const { verts, vRad, vIsJunc, adj, vHash } = skelGraph;
     const m = branchPts.length, nSeg = m - 1;
     const snapR = Math.max(guideTolW, 3.0);
 
     function nearVerts(pt, rad, limit = 28) {
+        expandBBoxRect(exploredBox, pt[0] - rad, pt[1] - rad, pt[0] + rad, pt[1] + rad);
         const hits = vHash.queryRadius(pt[0], pt[1], rad), arr = [];
         for (let i = 0; i < hits.length; i++) {
             const vi = hits[i];
@@ -8504,9 +8663,13 @@ function routeBranchOnSkeletonGraph(branchPts, segIsShade, skelGraph, guideTolW,
     const clickPolyLen = polylineLength(branchPts);
     const minLoopLen = (m >= 3 && hypot(branchPts[0][0] - branchPts[m - 1][0], branchPts[0][1] - branchPts[m - 1][1]) < snapR) ? 0.35 * clickPolyLen : 0.0;
 
-    // State key: (sIdx, u, prev) packed safely as string
+    // State key: (sIdx, u, prev) packed as exact 53-bit integer when within safe bounds
     const gCost = new Map(), parent = new Map(), pEdge = new Map(), stateInfo = new Map(), pq = new MinHeap();
-    const keyOf = (sIdx, u, prev) => `${sIdx}_${u}_${prev}`;
+    const vStride = verts.length + 2;
+    const useNumKey = (nSeg * vStride * vStride) < 4e15;
+    const keyOf = useNumKey
+        ? ((sIdx, u, prev) => (sIdx * vStride + (u + 1)) * vStride + (prev + 1))
+        : ((sIdx, u, prev) => `${sIdx}_${u}_${prev}`);
     for (const st of starts) {
         const k = keyOf(0, st.vi, -1);
         const g0 = (startTight ? 0.85 : 0.25) * st.d;
@@ -8535,6 +8698,10 @@ function routeBranchOnSkeletonGraph(branchPts, segIsShade, skelGraph, guideTolW,
             const ed = edgesU[ei], v = ed.to;
             if (v === prev) continue;
             const vx = verts[v][0], vy = verts[v][1];
+            if (exploredBox) {
+                expandBBoxPt(exploredBox, vx, vy);
+                for (let sk = 0; sk < ed.sub.length; sk++) expandBBoxPt(exploredBox, ed.sub[sk][0], ed.sub[sk][1]);
+            }
             if (breakZones && breakZones.length > 0 && (pointInBreakZones(vx, vy, breakZones) || polylineHitsBreakZones(ed.sub, breakZones))) continue;
             let turnPen = 0.0;
             if (prev >= 0) {
@@ -8543,9 +8710,27 @@ function routeBranchOnSkeletonGraph(branchPts, segIsShade, skelGraph, guideTolW,
                 const na = hypot(ax, ay), nb = hypot(bx, by);
                 if (na > 1e-6 && nb > 1e-6) {
                     const c = clamp((ax * bx + ay * by) / (na * nb), -1, 1);
-                    if (c < -0.58) continue;
-                    const wTurn = vIsJunc[u] ? 28.0 : 12.0;
+                    const isHairSeg = !segIsShade[Math.min(sIdx, nSeg - 1)];
+                    if (isHairSeg ? (vIsJunc[u] ? c < 0.22 : c < -0.10) : (c < -0.58)) continue;
+                    const wTurn = isHairSeg ? (vIsJunc[u] ? 44.0 : 18.0) : (vIsJunc[u] ? 28.0 : 12.0);
                     turnPen = wTurn * Math.pow(1.0 - c, 1.35);
+                    if (isHairSeg && parent.has(ck)) {
+                        const pState = stateInfo.get(parent.get(ck));
+                        const prev2 = pState ? pState[2] : -1;
+                        if (prev2 >= 0) {
+                            const p2x = verts[prev2][0], p2y = verts[prev2][1];
+                            const v0x = px - p2x, v0y = py - p2y;
+                            const n0 = hypot(v0x, v0y);
+                            if (n0 > 1e-6) {
+                                const a1 = Math.atan2(v0x * ay - v0y * ax, v0x * ax + v0y * ay);
+                                const a2 = Math.atan2(ax * by - ay * bx, ax * bx + ay * by);
+                                if (a1 * a2 < 0) {
+                                    const minA = Math.min(Math.abs(a1), Math.abs(a2));
+                                    if (minA > 0.14) turnPen += (vIsJunc[u] ? 28.0 : 14.0) * minA;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let ns = sIdx;
@@ -8561,7 +8746,7 @@ function routeBranchOnSkeletonGraph(branchPts, segIsShade, skelGraph, guideTolW,
             }
         }
     }
-    if (!bestGoalK) return null;
+    if (bestGoalK === null) return null;
 
     const revSteps = [];
     let cur = bestGoalK;
@@ -8598,19 +8783,20 @@ function routeBranchOnSkeletonGraph(branchPts, segIsShade, skelGraph, guideTolW,
             if (bestK < 4 || bestD > 4.0) continue;
             const markHalf = Math.round(Math.max(3.5, 1.55 * jc.rad) / 0.5);
             for (let k = Math.max(0, bestK - markHalf); k <= Math.min(pts.length - 1, bestK + markHalf); k++) bMask[k] = 1;
-            const trimHalf = Math.min(Math.round(Math.min(5.0, 1.2 * jc.rad) / 0.5), Math.min(bestK - 3, pts.length - 4 - bestK));
+            const trimHalf = Math.min(Math.round(Math.min(10.0, Math.max(4.0, 1.85 * jc.rad)) / 0.5), Math.min(bestK - 3, pts.length - 4 - bestK));
             if (trimHalf >= 3) {
                 const iA = bestK - trimHalf, iB = bestK + trimHalf;
-                const tA = estimateTerminalDirCurv(pts.slice(0, iA + 1), true, 8.0).tOut;
-                const tB = estimateTerminalDirCurv(pts.slice(iB), false, 8.0).tOut;
+                const tA = estimateTerminalDirCurv(pts.slice(0, iA + 1), true, 9.0).tOut;
+                const tB = estimateTerminalDirCurv(pts.slice(iB), false, 9.0).tOut;
                 const ang = Math.acos(clamp(-(tA[0] * tB[0] + tA[1] * tB[1]), -1, 1)) * RAD2DEG;
-                if (ang <= 52.0) {
+                if (ang <= 64.0) {
                     const br = hermiteBridge(pts[iA], tA, pts[iB], [-tB[0], -tB[1]], 0.5);
                     if (br.length >= 3) {
                         const span = iB - iA;
                         for (let k = 1; k < span; k++) {
                             const f = (k / span) * (br.length - 1), b0 = Math.floor(f), b1 = Math.min(br.length - 1, b0 + 1), w = f - b0;
                             pts[iA + k] = [br[b0][0] + w * (br[b1][0] - br[b0][0]), br[b0][1] + w * (br[b1][1] - br[b0][1])];
+                            bMask[iA + k] = 1;
                         }
                     }
                 }
@@ -8620,11 +8806,11 @@ function routeBranchOnSkeletonGraph(branchPts, segIsShade, skelGraph, guideTolW,
     return { pts, bridgeMask: bMask, prior, fromSkeleton: true };
 }
 
-function traceGuidedBranchSE2(branchPts, segIsShade, tier0, guideTolW, startTight = false, endTight = false, breakZones = null) {
+function traceGuidedBranchSE2(branchPts, segIsShade, tier0, guideTolW, startTight = false, endTight = false, breakZones = null, exploredBox = null) {
     const m = branchPts.length; if (m < 2) return null;
     // 1. Unified Skeleton-Graph-First Routing (100% identical 2x Zhang-Suen centerline quality as v25 Auto!)
     if (tier0.skelGraph) {
-        const skRes = routeBranchOnSkeletonGraph(branchPts, segIsShade, tier0.skelGraph, guideTolW, startTight, endTight, breakZones);
+        const skRes = routeBranchOnSkeletonGraph(branchPts, segIsShade, tier0.skelGraph, guideTolW, startTight, endTight, breakZones, exploredBox);
         if (skRes) return skRes;
         // Hybrid per-segment: keep skeleton wherever ink is in mask2, use High-Contrast SE(2) ONLY on broken/faint segments!
         if (m >= 3) {
@@ -8632,9 +8818,9 @@ function traceGuidedBranchSE2(branchPts, segIsShade, tier0, guideTolW, startTigh
             let anySkel = false;
             for (let k = 0; k < m - 1; k++) {
                 const subPts = [branchPts[k], branchPts[k + 1]], subSh = [segIsShade[k]];
-                let segR = routeBranchOnSkeletonGraph(subPts, subSh, tier0.skelGraph, guideTolW, k === 0 ? startTight : false, k === m - 2 ? endTight : false, breakZones);
+                let segR = routeBranchOnSkeletonGraph(subPts, subSh, tier0.skelGraph, guideTolW, k === 0 ? startTight : false, k === m - 2 ? endTight : false, breakZones, exploredBox);
                 if (segR) anySkel = true;
-                else segR = traceGuidedBranchSE2Pixels(subPts, subSh, tier0, guideTolW, k === 0 ? startTight : false, k === m - 2 ? endTight : false, breakZones);
+                else segR = traceGuidedBranchSE2Pixels(subPts, subSh, tier0, guideTolW, k === 0 ? startTight : false, k === m - 2 ? endTight : false, breakZones, exploredBox);
                 if (!segR || segR.pts.length < 2) continue;
                 const k0 = segOutP.length === 0 ? 0 : 1;
                 for (let j = k0; j < segR.pts.length; j++) {
@@ -8649,11 +8835,11 @@ function traceGuidedBranchSE2(branchPts, segIsShade, tier0, guideTolW, startTigh
             }
         }
     }
-    return traceGuidedBranchSE2Pixels(branchPts, segIsShade, tier0, guideTolW, startTight, endTight, breakZones);
+    return traceGuidedBranchSE2Pixels(branchPts, segIsShade, tier0, guideTolW, startTight, endTight, breakZones, exploredBox);
 }
 
 // Upgraded High-Contrast Pixel SE(2) Fallback (rib-free directional coherence + 32x paper cost locks onto ultra-faint hairlines!)
-function traceGuidedBranchSE2Pixels(branchPts, segIsShade, tier0, guideTolW, startTight = false, endTight = false, breakZones = null) {
+function traceGuidedBranchSE2Pixels(branchPts, segIsShade, tier0, guideTolW, startTight = false, endTight = false, breakZones = null, exploredBox = null) {
     const m = branchPts.length; if (m < 2) return null;
     const { W, H, W2, H2, S, fg2Raw, ridge2, mask2, edt2 } = tier0;
     const fg2Guide = tier0.fg2Line || fg2Raw;
@@ -8692,6 +8878,7 @@ function traceGuidedBranchSE2Pixels(branchPts, segIsShade, tier0, guideTolW, sta
 
     const pStart = branchPts[0], pEnd = branchPts[m - 1];
     const seedRad = startTight ? Math.min(5.0, baseRFree) : Math.min(baseRFree, Math.max(3.0, segLens[0] * 0.45));
+    expandBBoxRect(exploredBox, pStart[0] - seedRad, pStart[1] - seedRad, pStart[0] + seedRad, pStart[1] + seedRad);
     const seeds = [], stStep = Math.max(1.0, seedRad / 4.0);
     for (let dy = -seedRad; dy <= seedRad + 0.01; dy += stStep) {
         for (let dx = -seedRad; dx <= seedRad + 0.01; dx += stStep) {
@@ -8710,16 +8897,20 @@ function traceGuidedBranchSE2Pixels(branchPts, segIsShade, tier0, guideTolW, sta
     const topSeeds = seeds.slice(0, Math.min(8, seeds.length));
     if (topSeeds.length === 0) topSeeds.push({ x: clamp(pStart[0], 1, W - 2), y: clamp(pStart[1], 1, H - 2), sc: 0 });
 
-    const steers = [[-3, 0.72], [-2, 0.28], [-1, 0.05], [0, 0.0], [1, 0.05], [2, 0.28], [3, 0.72]];
+    const steersHair = [[-2, 1.05], [-1, 0.20], [0, 0.0], [1, 0.20], [2, 1.05]];
+    const steersShade = [[-3, 1.40], [-2, 0.38], [-1, 0.08], [0, 0.0], [1, 0.08], [2, 0.38], [3, 1.40]];
     const invCell = 1.0 / stepPx;
-    const keyOf = (x, y, h, sIdx) => `${sIdx}_${Math.round(x * invCell)}_${Math.round(y * invCell)}_${h}`;
+    const useNumPixKey = (W * invCell < 8000 && H * invCell < 8000 && nSeg < 2048);
+    const keyOf = useNumPixKey
+        ? ((x, y, h, sIdx) => (((sIdx * 8192 + Math.round(x * invCell)) * 8192 + Math.round(y * invCell)) * 32) + h)
+        : ((x, y, h, sIdx) => `${sIdx}_${Math.round(x * invCell)}_${Math.round(y * invCell)}_${h}`);
     const minCPerPx = 0.10;
     const gCost = new Map(), stateMap = new Map(), parent = new Map(), pq = new MinHeap();
     for (const sd of topSeeds) {
         for (let h = 0; h < nH; h++) {
             const k = keyOf(sd.x, sd.y, h, 0), g0 = Math.max(0, 0.4 - 0.4 * evalEmission(sd.x, sd.y, h, segIsShade[0]));
             if (g0 < (gCost.get(k) ?? 1e9)) {
-                gCost.set(k, g0); stateMap.set(k, [sd.x, sd.y, h, 0]);
+                gCost.set(k, g0); stateMap.set(k, [sd.x, sd.y, h, 0, 0, 0, 0]);
                 pq.push([g0 + (hypot(branchPts[1][0] - sd.x, branchPts[1][1] - sd.y) + remLenAfter[0]) * minCPerPx, g0, k]);
             }
         }
@@ -8732,7 +8923,7 @@ function traceGuidedBranchSE2Pixels(branchPts, segIsShade, tier0, guideTolW, sta
         if (gCur > (gCost.get(ck) ?? 1e9) + 1e-6) continue;
         if (fCur >= bestGoalScore) break;
         expansions++;
-        const [x, y, h, sIdx] = stateMap.get(ck);
+        const [x, y, h, sIdx, prevDh, lastSign, straightRun] = stateMap.get(ck);
         if (sIdx === nSeg - 1) {
             const dGoal = hypot(pEnd[0] - x, pEnd[1] - y);
             if (dGoal <= goalRad) {
@@ -8744,9 +8935,12 @@ function traceGuidedBranchSE2Pixels(branchPts, segIsShade, tier0, guideTolW, sta
         const pA = branchPts[sIdx], pB = branchPts[sIdx + 1];
         const rFreeLoc = Math.max(baseRFree, 0.35 * segLens[sIdx]);
         const rMaxLoc = Math.max(2.4 * guideTolW, 0.80 * segLens[sIdx] + 28.0);
+        const steers = segIsShade[sIdx] ? steersShade : steersHair;
         for (let st = 0; st < steers.length; st++) {
-            const nh = (h + steers[st][0] + nH) % nH, nx = x + stepPx * cosL[nh], ny = y + stepPx * sinL[nh];
+            const dh = steers[st][0];
+            const nh = (h + dh + nH) % nH, nx = x + stepPx * cosL[nh], ny = y + stepPx * sinL[nh];
             if (nx < 1 || nx > W - 2 || ny < 1 || ny > H - 2) continue;
+            if (exploredBox) { expandBBoxPt(exploredBox, x, y); expandBBoxPt(exploredBox, nx, ny); }
             if (breakZones && breakZones.length > 0 && segIntersectsBreakZones(x, y, nx, ny, breakZones)) continue;
             let nSegIdx = sIdx;
             const dtCur = pointToSegDistT(nx, ny, pA[0], pA[1], pB[0], pB[1]);
@@ -8760,21 +8954,36 @@ function traceGuidedBranchSE2Pixels(branchPts, segIsShade, tier0, guideTolW, sta
             if (dtUse.dist > rMaxLoc) continue;
             const dExc = Math.max(0, dtUse.dist - rFreeLoc);
             const latPen = 0.004 * dExc * dExc;
-            // High-contrast directional ink vs paper cost (~32x ratio!) locks onto ultra-faint hairlines
-            const em = evalEmission(0.5 * (x + nx), 0.5 * (y + ny), nh, segIsShade[nSegIdx]);
+            // High-contrast directional ink vs paper cost + Elastica curvature-continuity & anti-bulge sign-reversal cost
+            const isSh = segIsShade[nSegIdx];
+            const em = evalEmission(0.5 * (x + nx), 0.5 * (y + ny), nh, isSh);
             const stepCost = stepPx * (0.10 + 3.10 * Math.pow(1.0 - em, 1.85));
-            const ng = gCur + stepCost + steers[st][1] + latPen;
+            const d2h = dh - prevDh;
+            const dkPen = (isSh ? 0.12 : 0.30) * d2h * d2h;
+            let revPen = 0.0, newSign = lastSign, newRun = straightRun;
+            if (dh !== 0) {
+                const curS = dh > 0 ? 1 : -1;
+                if (lastSign !== 0 && curS !== lastSign) {
+                    revPen = (isSh ? 0.45 : 1.45) * Math.exp((isSh ? -0.30 : -0.22) * straightRun);
+                }
+                newSign = curS;
+                newRun = 0;
+            } else {
+                newRun = straightRun + 1;
+                if (newRun > 6) newSign = 0;
+            }
+            const ng = gCur + stepCost + steers[st][1] + dkPen + revPen + latPen;
             const nk = keyOf(nx, ny, nh, nSegIdx);
             if (ng < (gCost.get(nk) ?? 1e9)) {
-                gCost.set(nk, ng); stateMap.set(nk, [nx, ny, nh, nSegIdx]); parent.set(nk, ck);
+                gCost.set(nk, ng); stateMap.set(nk, [nx, ny, nh, nSegIdx, dh, newSign, newRun]); parent.set(nk, ck);
                 pq.push([ng + (hypot(pB2[0] - nx, pB2[1] - ny) + remLenAfter[nSegIdx]) * minCPerPx, ng, nk]);
             }
         }
     }
     let rawPts = [], rawPrior = [];
-    if (bestGoalK) {
+    if (bestGoalK !== null) {
         let cur = bestGoalK;
-        while (cur) { const [cx, cy, , sIdx] = stateMap.get(cur); rawPts.push([cx, cy]); rawPrior.push(segIsShade[sIdx] ? 1 : -1); cur = parent.get(cur); }
+        while (cur !== undefined) { const [cx, cy, , sIdx] = stateMap.get(cur); rawPts.push([cx, cy]); rawPrior.push(segIsShade[sIdx] ? 1 : -1); cur = parent.get(cur); }
         rawPts.reverse(); rawPrior.reverse();
     } else {
         rawPts = branchPts.map(p => [p[0], p[1]]);
@@ -8809,11 +9018,11 @@ function traceGuidedBranchSE2Pixels(branchPts, segIsShade, tier0, guideTolW, sta
                 if (bestV > 0.08) {
                     let bestU = us[bestK];
                     if (bestK > 0 && bestK < 6) { const den = vals[bestK - 1] - 2 * vals[bestK] + vals[bestK + 1]; if (den < -1e-6) bestU += clamp(0.5 * (vals[bestK - 1] - vals[bestK + 1]) / den, -0.5, 0.5) * 0.5; }
-                    shifts[i] = clamp(bestU, -1.5, 1.5);
+                    shifts[i] = clamp(bestU, -0.9, 0.9);
                 }
             }
         }
-        const shSm = gaussian1D(shifts, 1.8);
+        const shSm = gaussian1D(shifts, 2.6);
         for (let i = 0; i < pts.length; i++) pts[i] = [pts[i][0] + shSm[i] * N[i][0], pts[i][1] + shSm[i] * N[i][1]];
     }
     return { pts, bridgeMask: new Uint8Array(pts.length), prior, fromSkeleton: false };
@@ -8846,7 +9055,161 @@ function refineGuidedFreeTip(ptsIn, priorIn, isEnd, tier0, maxAdjustW = 9.0) {
     return { pts: isEnd ? ori.reverse() : ori, prior: Int8Array.from(isEnd ? prO.reverse() : prO) };
 }
 
-function traceSingleGuidedStroke(userStroke, tier0, searchR_orig, breakZones = null) {
+function fairGuidedSmoothHairlineBranch(ptsIn, bridgeMaskIn, priorIn, interiorWaypoints = null, ds = 0.5) {
+    if (!ptsIn || ptsIn.length < 24) return { pts: ptsIn, bridgeMask: bridgeMaskIn, prior: priorIn };
+    let pts = ptsIn.map(p => [p[0], p[1]]);
+    let bmask = Uint8Array.from(bridgeMaskIn);
+    let prior = Int8Array.from(priorIn);
+
+    const estDir = (arr, idx, forward, winPx = 9.0) => {
+        const n = arr.length, steps = Math.max(3, Math.round(winPx / ds)), p0 = arr[idx];
+        let tx = 0, ty = 0;
+        for (let k = 1; k <= steps; k++) {
+            const j = forward ? (idx + k) : (idx - k);
+            if (j < 0 || j >= n) break;
+            const dx = arr[j][0] - p0[0], dy = arr[j][1] - p0[1], l = hypot(dx, dy);
+            if (l > 1e-6) {
+                const w = Math.exp(-(k - 1) / Math.max(3.5, steps * 0.5));
+                tx += (dx / l) * w; ty += (dy / l) * w;
+            }
+        }
+        const tn = hypot(tx, ty);
+        if (tn < 1e-6) return [1, 0];
+        return forward ? [tx / tn, ty / tn] : [-tx / tn, -ty / tn];
+    };
+
+    const computeLobes = (arr) => {
+        const n = arr.length;
+        const xs0 = new Float64Array(n), ys0 = new Float64Array(n);
+        for (let i = 0; i < n; i++) { xs0[i] = arr[i][0]; ys0[i] = arr[i][1]; }
+        const sig = Math.max(1.5, 2.0 / ds);
+        const xs = gaussian1D(xs0, sig), ys = gaussian1D(ys0, sig);
+        const dx = new Float64Array(n), dy = new Float64Array(n);
+        const ddx = new Float64Array(n), ddy = new Float64Array(n);
+        for (let i = 0; i < n; i++) { const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), d = Math.max(b - a, 1); dx[i] = (xs[b] - xs[a]) / d; dy[i] = (ys[b] - ys[a]) / d; }
+        for (let i = 0; i < n; i++) { const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), d = Math.max(b - a, 1); ddx[i] = (dx[b] - dx[a]) / d; ddy[i] = (dy[b] - dy[a]) / d; }
+        const rawSgn = new Int8Array(n), dth = new Float64Array(n), sp = new Float64Array(n);
+        for (let i = 0; i < n; i++) {
+            const s = Math.max(hypot(dx[i], dy[i]), 1e-6); sp[i] = s;
+            const kap = (dx[i] * ddy[i] - dy[i] * ddx[i]) / (s * s * s);
+            dth[i] = kap * s; rawSgn[i] = kap >= 0 ? 1 : -1;
+        }
+        const lobes = [];
+        for (let i = 0; i < n; ) {
+            let j = i + 1, tS = 0, aS = 0;
+            while (j < n && rawSgn[j] === rawSgn[i]) j++;
+            for (let k = i; k < j; k++) { tS += dth[k]; aS += sp[k]; }
+            lobes.push([i, j, rawSgn[i], Math.abs(tS * RAD2DEG), aS]);
+            i = j;
+        }
+        return lobes;
+    };
+
+    const tryBridge = (aIdx, bIdx, padPx, maxDev = 14.0) => {
+        const n = pts.length, pad = Math.round(padPx / ds);
+        const i0 = Math.max(3, aIdx - pad), i1 = Math.min(n - 4, bIdx + pad);
+        if (i1 <= i0 + 4) return false;
+        // Only excise strictly inside user-marked hairline spans (prior < 0)
+        for (let k = i0; k <= i1; k++) if (prior[k] >= 0) return false;
+        const p0 = pts[i0], p1 = pts[i1], dist = hypot(p1[0] - p0[0], p1[1] - p0[1]);
+        if (dist < 2.5 || dist > 68.0) return false;
+        const t0 = estDir(pts, i0, false, 9.0), t1 = estDir(pts, i1, true, 9.0);
+        const ux = (p1[0] - p0[0]) / dist, uy = (p1[1] - p0[1]) / dist;
+        const c0 = t0[0] * ux + t0[1] * uy, c1 = t1[0] * ux + t1[1] * uy;
+        const turnDeg = Math.acos(clamp(t0[0] * t1[0] + t0[1] * t1[1], -1, 1)) * RAD2DEG;
+        if (c0 < 0.45 || c1 < 0.45 || turnDeg > 92.0) return false;
+        const br = hermiteBridge(p0, t0, p1, t1, ds);
+        if (br.length < 3) return false;
+        let maxD = 0, peakIdx = i0;
+        for (let k = i0; k <= i1; k++) {
+            const pk = pts[k];
+            let minD = 1e9;
+            for (let b = 0; b < br.length; b++) {
+                const d = hypot(pk[0] - br[b][0], pk[1] - br[b][1]);
+                if (d < minD) minD = d;
+            }
+            if (minD > maxD) { maxD = minD; peakIdx = k; }
+        }
+        if (maxD < 0.35 || maxD > maxDev) return false;
+        // If user explicitly placed an interior smooth waypoint directly on the bulge crest, respect it
+        if (interiorWaypoints && interiorWaypoints.length > 0) {
+            const pk = pts[peakIdx];
+            for (let w = 0; w < interiorWaypoints.length; w++) {
+                if (hypot(pk[0] - interiorWaypoints[w][0], pk[1] - interiorWaypoints[w][1]) <= 5.0) return false;
+            }
+        }
+        const newPts = pts.slice(0, i0).concat(br, pts.slice(i1 + 1));
+        const newBm = new Uint8Array(newPts.length);
+        newBm.set(bmask.subarray(0, i0), 0);
+        newBm.fill(1, i0, i0 + br.length);
+        newBm.set(bmask.subarray(i1 + 1), i0 + br.length);
+        const newPr = new Int8Array(newPts.length);
+        newPr.set(prior.subarray(0, i0), 0);
+        newPr.fill(-1, i0, i0 + br.length);
+        newPr.set(prior.subarray(i1 + 1), i0 + br.length);
+        pts = newPts; bmask = newBm; prior = newPr;
+        return true;
+    };
+
+    // Pass A: Excise localized speedbumps (3-lobe shoulder-crest-shoulder) & sandwiched opposite-sign bulges
+    for (let pass = 0; pass < 4; pass++) {
+        if (pts.length < 24) break;
+        const lobes = computeLobes(pts);
+        if (lobes.length < 3) break;
+        let applied = false;
+        for (let k = 1; k + 2 < lobes.length; k++) {
+            const L1 = lobes[k], Lc = lobes[k + 1], L2 = lobes[k + 2];
+            if (L1[2] === L2[2] && Lc[2] === -L1[2]) {
+                const totSpan = L1[4] + Lc[4] + L2[4];
+                if (totSpan <= 52.0 && L1[4] <= 24.0 && L2[4] <= 24.0 && Lc[4] <= 28.0) {
+                    if (tryBridge(L1[0], L2[1] - 1, 4.0, 14.0)) { applied = true; break; }
+                }
+            }
+        }
+        if (applied) continue;
+        for (let k = 1; k < lobes.length - 1; k++) {
+            const Lp = lobes[k - 1], Lm = lobes[k], Ln = lobes[k + 1];
+            if (Lp[2] === Ln[2] && Lm[2] === -Lp[2] && Lm[4] <= 34.0 && Lm[3] <= 75.0) {
+                if (tryBridge(Lm[0], Lm[1] - 1, 8.0, 14.0)) { applied = true; break; }
+            }
+        }
+        if (!applied) break;
+    }
+
+    // Pass B: Zero-shrinkage 4th-order biharmonic fairing (D4(cubic) == 0 -> preserves ellipses/ovals identically!)
+    const n = pts.length;
+    if (n >= 12) {
+        const origX = new Float64Array(n), origY = new Float64Array(n);
+        let curX = new Float64Array(n), curY = new Float64Array(n);
+        let nxtX = new Float64Array(n), nxtY = new Float64Array(n);
+        for (let i = 0; i < n; i++) { origX[i] = curX[i] = pts[i][0]; origY[i] = curY[i] = pts[i][1]; }
+        const scales = [[2, 10, 0.042], [1, 10, 0.042]];
+        for (let si = 0; si < scales.length; si++) {
+            const [s, iters, alpha] = scales[si];
+            if (n <= 4 * s + 2) continue;
+            for (let it = 0; it < iters; it++) {
+                nxtX.set(curX); nxtY.set(curY);
+                const lo = 2 * s, hi = n - 2 * s;
+                for (let i = lo; i < hi; i++) {
+                    if (prior[i] >= 0) continue; // Keep shade spines untouched
+                    const d4x = curX[i - 2 * s] - 4 * curX[i - s] + 6 * curX[i] - 4 * curX[i + s] + curX[i + 2 * s];
+                    const d4y = curY[i - 2 * s] - 4 * curY[i - s] + 6 * curY[i] - 4 * curY[i + s] + curY[i + 2 * s];
+                    let nx = curX[i] - alpha * d4x, ny = curY[i] - alpha * d4y;
+                    const dx = nx - origX[i], dy = ny - origY[i], dn = hypot(dx, dy);
+                    const cap = bmask[i] ? 3.5 : 1.4;
+                    if (dn > cap) { const f = cap / dn; nx = origX[i] + dx * f; ny = origY[i] + dy * f; }
+                    nxtX[i] = nx; nxtY[i] = ny;
+                }
+                const tx = curX; curX = nxtX; nxtX = tx;
+                const ty = curY; curY = nxtY; nxtY = ty;
+            }
+        }
+        for (let i = 2; i < n - 2; i++) if (prior[i] < 0) pts[i] = [curX[i], curY[i]];
+    }
+    return { pts, bridgeMask: bmask, prior };
+}
+
+function traceSingleGuidedStroke(userStroke, tier0, searchR_orig, breakZones = null, exploredBox = null) {
     const ptsU = userStroke.pts; if (!ptsU || ptsU.length < 2) return null;
     const { workToOrig, roi, fg2Raw, ridge2, W2, H2, S } = tier0;
     const invS = 1.0 / workToOrig, rx0 = roi[0], ry0 = roi[1];
@@ -8870,12 +9233,15 @@ function traceSingleGuidedStroke(userStroke, tier0, searchR_orig, breakZones = n
             for (let k = 0; k < rp.length; k++) { const s = (k / Math.max(1, rp.length - 1)) * tot; while (j < cum.length - 2 && cum[j + 1] < s) j++; pr[k] = segSh[j] ? 1 : -1; }
             tr = { pts: rp, bridgeMask: new Uint8Array(rp.length), prior: pr, fromSkeleton: false };
         } else {
-            tr = traceGuidedBranchSE2(xy, segSh, tier0, guideTolW, br.startCorner, br.endCorner, breakZones);
+            tr = traceGuidedBranchSE2(xy, segSh, tier0, guideTolW, br.startCorner, br.endCorner, breakZones, exploredBox);
             if (!tr) continue;
             if (!tr.fromSkeleton) {
                 if (!br.startCorner) { const r1 = refineGuidedFreeTip(tr.pts, tr.prior, false, tier0, Math.min(8.0, guideTolW * 0.5)); tr.pts = r1.pts; tr.prior = r1.prior; tr.bridgeMask = new Uint8Array(tr.pts.length); }
                 if (!br.endCorner) { const r2 = refineGuidedFreeTip(tr.pts, tr.prior, true, tier0, Math.min(8.0, guideTolW * 0.5)); tr.pts = r2.pts; tr.prior = r2.prior; tr.bridgeMask = new Uint8Array(tr.pts.length); }
             }
+            const innerWps = xy.length > 2 ? xy.slice(1, -1) : null;
+            const faired = fairGuidedSmoothHairlineBranch(tr.pts, tr.bridgeMask || new Uint8Array(tr.pts.length), tr.prior, innerWps, 0.5);
+            tr.pts = faired.pts; tr.bridgeMask = faired.bridgeMask; tr.prior = faired.prior;
         }
         traced.push({ br, pts: tr.pts, bridgeMask: tr.bridgeMask || new Uint8Array(tr.pts.length), prior: tr.prior });
     }
@@ -8948,17 +9314,34 @@ function traceSingleGuidedStroke(userStroke, tier0, searchR_orig, breakZones = n
 }
 
 function mergeGuidedWithAutoBaseline(autoStrokes, guidedStrokes, guideTolW) {
-    if (!guidedStrokes || guidedStrokes.length === 0) return autoStrokes.map(cloneStrokeObj);
+    if (!guidedStrokes || guidedStrokes.length === 0) return autoStrokes.slice();
     const coverR = clamp(0.42 * guideTolW, 3.0, 22.0), stubR = coverR * 1.45;
     const gSamples = [], gHash = new SpatialHash2D(Math.max(coverR, 6.0));
+    const gBoxes = [];
+    let gMinX = Infinity, gMinY = Infinity, gMaxX = -Infinity, gMaxY = -Infinity;
     for (const gs of guidedStrokes) {
         if (gs.pts.length < 2) continue;
+        const [bx0, by0, bx1, by1] = computePolylineBBox(gs.pts);
+        const eb = [bx0 - stubR, by0 - stubR, bx1 + stubR, by1 + stubR];
+        gBoxes.push(eb);
+        if (eb[0] < gMinX) gMinX = eb[0]; if (eb[1] < gMinY) gMinY = eb[1];
+        if (eb[2] > gMaxX) gMaxX = eb[2]; if (eb[3] > gMaxY) gMaxY = eb[3];
         const { T } = smoothTangentsNormals(gs.pts, false, 4.0, 0.5);
         for (let k = 0; k < gs.pts.length; k += 2) { gHash.add(gs.pts[k][0], gs.pts[k][1], gSamples.length); gSamples.push({ x: gs.pts[k][0], y: gs.pts[k][1], tx: T[k][0], ty: T[k][1] }); }
     }
     const out = [];
     for (const st of autoStrokes) {
         const pts = st.pts; if (pts.length < 3) continue;
+        const [s0, s1, s2, s3] = computePolylineBBox(pts);
+        let hitsAnyG = !(s2 < gMinX || s0 > gMaxX || s3 < gMinY || s1 > gMaxY);
+        if (hitsAnyG && gBoxes.length > 1) {
+            hitsAnyG = false;
+            for (let bi = 0; bi < gBoxes.length; bi++) {
+                const eb = gBoxes[bi];
+                if (!(s2 < eb[0] || s0 > eb[2] || s3 < eb[1] || s1 > eb[3])) { hitsAnyG = true; break; }
+            }
+        }
+        if (!hitsAnyG) { out.push(st); continue; }
         const stLen = polylineLength(pts), { T } = smoothTangentsNormals(pts, st.closed, 4.0, 0.5);
         const covered = new Uint8Array(pts.length); let nearAnyCnt = 0;
         for (let k = 0; k < pts.length; k++) {
@@ -8976,7 +9359,7 @@ function mergeGuidedWithAutoBaseline(autoStrokes, guidedStrokes, guideTolW) {
         const covDil = Uint8Array.from(covered);
         for (let k = 0; k < pts.length; k++) if (covered[k]) for (let d = -2; d <= 2; d++) { const kk = k + d; if (kk >= 0 && kk < pts.length) covDil[kk] = 1; }
         let anyCov = false; for (let k = 0; k < pts.length; k++) if (covDil[k]) { anyCov = true; break; }
-        if (!anyCov) { out.push(cloneStrokeObj(st)); continue; }
+        if (!anyCov) { out.push(st); continue; }
         let i = 0;
         while (i < pts.length) {
             if (covDil[i]) { i++; continue; }
@@ -8993,7 +9376,7 @@ function mergeGuidedWithAutoBaseline(autoStrokes, guidedStrokes, guideTolW) {
             i = j;
         }
     }
-    for (const gs of guidedStrokes) out.push(cloneStrokeObj(gs));
+    for (const gs of guidedStrokes) out.push(gs);
     return out;
 }
 
@@ -9054,17 +9437,29 @@ function measureSignedEdgesFromSpine(pts, normals, fg2, W2, H2, S, thrRatio = 0.
     return { dLeft, dRight, uPeak, cleanL, cleanR };
 }
 
-function profileStrokeWidths(pts, bridgeMask, normals, fg2, W2, H2, juncInfo, cfg, maxU) {
+function profileStrokeWidths(pts, bridgeMask, normals, fg2, W2, H2, juncInfo, cfg, maxU, juncHash = null, juncMaxR = 0) {
     const n = pts.length;
     let { dLeft: wL, dRight: wR, uPeak } = measureSignedEdgesFromSpine(pts, normals, fg2, W2, H2, cfg.upscale, 0.46, maxU);
     const masked = Uint8Array.from(bridgeMask);
     if (juncInfo && juncInfo.length > 0) {
-        for (let i = 0; i < n; i++) {
-            if (masked[i]) continue;
-            const px = pts[i][0], py = pts[i][1];
-            for (let j = 0; j < juncInfo.length; j++) {
-                const dx = px - juncInfo[j][0], dy = py - juncInfo[j][1], r = juncInfo[j][2];
-                if (dx * dx + dy * dy < r * r) { masked[i] = 1; break; }
+        if (juncHash && juncMaxR > 0) {
+            for (let i = 0; i < n; i++) {
+                if (masked[i]) continue;
+                const px = pts[i][0], py = pts[i][1];
+                const hits = juncHash.queryRadius(px, py, juncMaxR);
+                for (let k = 0; k < hits.length; k++) {
+                    const ji = juncInfo[hits[k]], dx = px - ji[0], dy = py - ji[1], r = ji[2];
+                    if (dx * dx + dy * dy < r * r) { masked[i] = 1; break; }
+                }
+            }
+        } else {
+            for (let i = 0; i < n; i++) {
+                if (masked[i]) continue;
+                const px = pts[i][0], py = pts[i][1];
+                for (let j = 0; j < juncInfo.length; j++) {
+                    const dx = px - juncInfo[j][0], dy = py - juncInfo[j][1], r = juncInfo[j][2];
+                    if (dx * dx + dy * dy < r * r) { masked[i] = 1; break; }
+                }
             }
         }
     }
@@ -9544,14 +9939,22 @@ function detectC0Corners(pts, cfg, forcedCorners = null, suppressWindows = null)
     return corners;
 }
 
-function smoothSegmentCurvatureAdaptive(pts, cfg) {
+function smoothSegmentCurvatureAdaptive(pts, cfg, guidedSmooth = false) {
     const n = pts.length, ds = cfg.resampleStep;
-    let wWide = Math.round(cfg.savgolWindowPx / ds); if (wWide % 2 === 0) wWide++;
+    const baseWinPx = guidedSmooth ? Math.max(cfg.savgolWindowPx, 8.5) : cfg.savgolWindowPx;
+    let wWide = Math.round(baseWinPx / ds); if (wWide % 2 === 0) wWide++;
     wWide = Math.min(wWide, n % 2 === 1 ? n : n - 1);
     if (wWide < 5 || n < 6) return pts.map(p => p.slice());
     const xs = new Float64Array(n), ys = new Float64Array(n);
     for (let i = 0; i < n; i++) { xs[i] = pts[i][0]; ys[i] = pts[i][1]; }
     const xW = savgolFilter1D(xs, wWide, 3), yW = savgolFilter1D(ys, wWide, 3);
+    if (guidedSmooth) {
+        // Guided smooth hairlines use cubic Savitzky-Golay without retreating to tight 2.5px windows on local bumps
+        const out = new Array(n);
+        for (let i = 0; i < n; i++) out[i] = [xW[i], yW[i]];
+        out[0] = pts[0].slice(); out[n - 1] = pts[n - 1].slice();
+        return out;
+    }
     let wTight = Math.round(cfg.savgolTightWindowPx / ds); if (wTight % 2 === 0) wTight++;
     wTight = Math.min(Math.max(wTight, 5), n % 2 === 1 ? n : n - 1);
     const xT = (wTight >= 5 && wTight < wWide) ? savgolFilter1D(xs, wTight, 2) : xs;
@@ -9563,12 +9966,12 @@ function smoothSegmentCurvatureAdaptive(pts, cfg) {
     return out;
 }
 
-function computeGlobalConvexitySigns(pts, knots, ds = 0.5) {
+function computeGlobalConvexitySigns(pts, knots, ds = 0.5, guidedSmooth = false) {
     const n = pts.length, K = knots.length - 1;
     if (K <= 0 || n < 8) return new Int8Array(Math.max(K, 0));
     const xs0 = new Float64Array(n), ys0 = new Float64Array(n);
     for (let i = 0; i < n; i++) { xs0[i] = pts[i][0]; ys0[i] = pts[i][1]; }
-    const sig = Math.max(2.0, 4.5 / ds), xs = gaussian1D(xs0, sig), ys = gaussian1D(ys0, sig);
+    const sig = Math.max(2.0, (guidedSmooth ? 6.0 : 4.5) / ds), xs = gaussian1D(xs0, sig), ys = gaussian1D(ys0, sig);
     const dx = new Float64Array(n), dy = new Float64Array(n), ddx = new Float64Array(n), ddy = new Float64Array(n);
     for (let i = 0; i < n; i++) { const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), d = Math.max(b - a, 1); dx[i] = (xs[b] - xs[a]) / d; dy[i] = (ys[b] - ys[a]) / d; }
     for (let i = 0; i < n; i++) { const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), d = Math.max(b - a, 1); ddx[i] = (dx[b] - dx[a]) / d; ddy[i] = (dy[b] - dy[a]) / d; }
@@ -9587,6 +9990,7 @@ function computeGlobalConvexitySigns(pts, knots, ds = 0.5) {
     }
     const isGen = (idx, lb) => {
         if (totArc > 120 && (idx === 0 || idx === lobes.length - 1) && lb[4] < 24 && lb[3] < 32) return false;
+        if (guidedSmooth) return lb[3] >= 28.0 || (lb[3] >= 18.0 && lb[4] >= 32.0);
         return lb[3] >= 18.0 || (lb[3] >= 11.0 && lb[4] >= 18.0);
     };
     while (lobes.length > 1) {
@@ -9699,7 +10103,7 @@ function runLevenbergMarquardt(resFn, x0, maxIter = 14) {
     return x;
 }
 
-function polishChainG1(pts, knots, beziers, closedSeam = false, clampTStart = null, clampTEnd = null) {
+function polishChainG1(pts, knots, beziers, closedSeam = false, clampTStart = null, clampTEnd = null, guidedSmooth = false) {
     const K = beziers.length;
     if (K < 2) return beziers;
     const segTargets = [], segUs = [], segArcLens = [];
@@ -9759,7 +10163,7 @@ function polishChainG1(pts, knots, beziers, closedSeam = false, clampTStart = nu
         return { out, ao, ai };
     }
 
-    const segCvx = computeGlobalConvexitySigns(pts, knots, 0.5);
+    const segCvx = computeGlobalConvexitySigns(pts, knots, 0.5, guidedSmooth);
     const Qt = [], Qn = [], slideCaps = [];
     for (let k = 1; k < K; k++) {
         const tx = Math.cos(thetas[k]), ty = Math.sin(thetas[k]);
@@ -9794,7 +10198,7 @@ function polishChainG1(pts, knots, beziers, closedSeam = false, clampTStart = nu
                     const Lk = segArcLens[k], cap = 0.65 * Lk;
                     res.push(Math.max(0, ao[k] - cap) * 2.0, Math.max(0, ai[k] - cap) * 2.0);
                     res.push(Math.max(0, Math.abs(Math.log(Math.max(ao[k], 0.2) / Math.max(ai[k], 0.2))) - Math.log(3.2)) * 0.85);
-                    res.push(0.30 * (k1 - k0) * Math.min(Lk, 90.0));
+                    res.push((guidedSmooth ? 0.55 : 0.30) * (k1 - k0) * Math.min(Lk, 90.0));
                     const sg = segCvx[k], L2 = Math.max(Lk * Lk, 9.0), chx = b[3][0] - b[0][0], chy = b[3][1] - b[0][1];
                     res.push(
                         85.0 * Math.max(0, -sg * (d0x * d1y - d0y * d1x)) / L2,
@@ -9807,7 +10211,7 @@ function polishChainG1(pts, knots, beziers, closedSeam = false, clampTStart = nu
                 for (let k = 1; k < K; k++) {
                     const lr = Math.log(Math.max(ao[k], 0.2) / Math.max(ai[k - 1], 0.2));
                     const kin = kappas[k - 1][1], kout = kappas[k][0];
-                    res.push(lr * 0.32, Math.max(0, Math.abs(lr) - Math.log(2.0)) * 1.65, 1.45 * (kout - kin) / (Math.abs(kin) + Math.abs(kout) + 0.030));
+                    res.push(lr * 0.32, Math.max(0, Math.abs(lr) - Math.log(2.0)) * 1.65, (guidedSmooth ? 2.40 : 1.45) * (kout - kin) / (Math.abs(kin) + Math.abs(kout) + 0.030));
                 }
                 return Float64Array.from(res);
             }, xCur, maxLmIter);
@@ -9865,13 +10269,13 @@ function segmentDenseMaxErr(sub, bez) {
     return { maxE, idx };
 }
 
-function fitMinimalBezierDpAndG1(pts, maxErr, stepPx = 0.5, maxTurnDeg = 135.0, closedSeam = false, clampTStart = null, clampTEnd = null) {
+function fitMinimalBezierDpAndG1(pts, maxErr, stepPx = 0.5, maxTurnDeg = 135.0, closedSeam = false, clampTStart = null, clampTEnd = null, guidedSmooth = false) {
     const n = pts.length; if (n < 2) return [];
     if (n <= 3) return [fitSingleCubicFree(pts, 2, 36, clampTStart, clampTEnd).bez];
     if (!closedSeam && cumulativeTurningDeg(pts) <= maxTurnDeg) {
         const f1 = fitSingleCubicFree(pts, 4, 50, clampTStart, clampTEnd);
         if (f1.ok && f1.maxE <= maxErr && segmentDenseMaxErr(pts, f1.bez).maxE <= maxErr * 1.05) {
-            return [projectCubicConvexG1(f1.bez, computeGlobalConvexitySigns(pts, [0, n - 1], stepPx)[0])];
+            return [projectCubicConvexG1(f1.bez, computeGlobalConvexitySigns(pts, [0, n - 1], stepPx, guidedSmooth)[0])];
         }
     }
     const { cands, keyPts, apexPts } = buildFontCandidateKnots(pts, stepPx), M = cands.length, totArc = polylineLength(pts);
@@ -9898,7 +10302,9 @@ function fitMinimalBezierDpAndG1(pts, maxErr, stepPx = 0.5, maxTurnDeg = 135.0, 
             const f = fitSingleCubicFree(sub, 3, 32, tsI, teJ);
             if (f.ok && f.maxE <= maxErr) {
                 const bez = f.bez, keyB = apexPts.has(cj) ? -0.14 : (keyPts.has(cj) ? -0.05 : 0);
-                const segL = (cj - ci) * stepPx, microP = (totArc > 50 && segL < 16) ? 0.30 * (1 - segL / 16) ** 2 : 0;
+                const segL = (cj - ci) * stepPx;
+                const microLim = guidedSmooth ? 22 : 16;
+                const microP = (totArc > 50 && segL < microLim) ? (guidedSmooth ? 0.85 : 0.30) * (1 - segL / microLim) ** 2 : 0;
                 const hOut = Math.max(hypot(bez[1][0] - bez[0][0], bez[1][1] - bez[0][1]), 0.5), hIn = Math.max(hypot(bez[3][0] - bez[2][0], bez[3][1] - bez[2][1]), 0.5);
                 const intraP = 0.14 * Math.max(0, Math.abs(Math.log(hOut / hIn)) - Math.log(2.6)) ** 2;
                 const interP = prevHIn !== null ? 0.28 * Math.max(0, Math.abs(Math.log(hOut / prevHIn)) - Math.log(2.2)) ** 2 : 0;
@@ -9911,7 +10317,8 @@ function fitMinimalBezierDpAndG1(pts, maxErr, stepPx = 0.5, maxTurnDeg = 135.0, 
                         const na = hypot(ax, ay), nb = hypot(bx, by);
                         if (na > 1e-8 && nb > 1e-8) { const a = Math.atan2(ax * by - ay * bx, clamp(ax * bx + ay * by, -na * nb, na * nb)); if (a > 0) posA += a; else negA -= a; }
                     }
-                    if (!(posA > 10 * DEG2RAD && negA > 10 * DEG2RAD)) inflP = 0.45;
+                    const minS = (guidedSmooth ? 18 : 10) * DEG2RAD;
+                    if (!(posA > minS && negA > minS)) inflP = guidedSmooth ? 1.85 : 0.45;
                 }
                 const tie = dpTie[i] + 0.08 * (f.rms / Math.max(maxErr, 0.1)) ** 2 + 0.02 * (f.maxE / Math.max(maxErr, 0.1)) ** 2 + keyB + microP + intraP + interP + inflP;
                 const cs = dpSegs[i] + 1;
@@ -9929,14 +10336,14 @@ function fitMinimalBezierDpAndG1(pts, maxErr, stepPx = 0.5, maxTurnDeg = 135.0, 
     let knots = [cands[0]].concat(knotPairs.map(p => cands[p[1]])), beziers = knotPairs.map(p => bestBez.get(bKey(p[0], p[1])));
     if (beziers.length === 1) return beziers;
     for (let it = 0; it < 2; it++) {
-        beziers = polishChainG1(pts, knots, beziers, closedSeam, clampTStart, clampTEnd);
+        beziers = polishChainG1(pts, knots, beziers, closedSeam, clampTStart, clampTEnd, guidedSmooth);
         let wk = -1, we = 0, wli = 0;
         for (let k = 0; k < beziers.length; k++) {
             const sub = pts.slice(knots[k], knots[k + 1] + 1); if (sub.length < 6) continue;
             const { maxE, idx } = segmentDenseMaxErr(sub, beziers[k]);
             if (maxE > we) { we = maxE; wk = k; wli = idx; }
         }
-        if (we <= maxErr * 1.25 || wk < 0) break;
+        if (we <= maxErr * (guidedSmooth ? 1.45 : 1.25) || wk < 0) break;
         const k0 = knots[wk], k1 = knots[wk + 1], mm = Math.max(4, Math.floor(0.15 * (k1 - k0)));
         const kMid = clamp(k0 + wli, k0 + mm, k1 - mm); if (kMid <= k0 + 3 || kMid >= k1 - 3) break;
         const bL = fitSingleCubicFree(pts.slice(k0, kMid + 1), 3, 32, wk === 0 ? clampTStart : null, null).bez;
@@ -9959,18 +10366,41 @@ function fitPolylineMinimalG1(pts, cfg, offsetXY, opts = {}) {
     const beziers = [];
     for (let k = 0; k < nChunks; k++) {
         const sub = rpts.slice(breaks[k], breaks[k + 1] + 1); if (sub.length < 2) continue;
-        const subS = applySmoothing ? smoothSegmentCurvatureAdaptive(sub, cfg) : sub;
+        let guidedSmooth = false;
+        if (detectCorners && applySmoothing && suppressWindows && suppressWindows.length > 0 && sub.length >= 6) {
+            let covCnt = 0, totCnt = 0;
+            const stepC = Math.max(1, Math.floor(sub.length / 24));
+            for (let si = 0; si < sub.length; si += stepC) {
+                totCnt++;
+                const px = sub[si][0], py = sub[si][1];
+                for (let wi = 0; wi < suppressWindows.length; wi++) {
+                    const w = suppressWindows[wi];
+                    if (w.length >= 3 && hypot(px - w[0], py - w[1]) <= w[2] + 1.5) { covCnt++; break; }
+                }
+            }
+            if (totCnt > 0 && (covCnt / totCnt) >= 0.60) guidedSmooth = true;
+        }
+        const subS = applySmoothing ? smoothSegmentCurvatureAdaptive(sub, cfg, guidedSmooth) : sub;
         const tsK = k === 0 ? clampTStart : null;
         const teK = k === nChunks - 1 ? clampTEnd : null;
-        const segs = fitMinimalBezierDpAndG1(subS, errTol, cfg.resampleStep, cfg.maxSingleCubicTurnDeg, isClosed && nChunks === 1, tsK, teK);
+        const segs = fitMinimalBezierDpAndG1(subS, errTol, cfg.resampleStep, cfg.maxSingleCubicTurnDeg, isClosed && nChunks === 1, tsK, teK, guidedSmooth);
         for (const seg of segs) beziers.push(seg.map(p => [p[0] + ox, p[1] + oy]));
     }
     const corners = cornersIdx.map(i => [rpts[i][0] + ox, rpts[i][1] + oy]);
     return { beziers, corners };
 }
 
-function detectShadeIntervalsAndSplit(rec, domSlantDeg, wHairBase, tier0, juncInfo, cfg, fitErrWork) {
-    const { fg2, W2, H2, S, maxU, roughPaper } = tier0;
+function detectShadeIntervalsAndSplit(rec, domSlantDeg, wHairBase, tier0, juncInfo, cfg, fitErrWork, caches = null) {
+    const cwHash = hashCornersAndWindows(rec.forcedCorners, rec.suppressWindows);
+    const s4Key = (caches && rec.geomKey) ? `${rec.geomKey}|${cwHash}|${domSlantDeg}|${wHairBase}|${fitErrWork}` : null;
+    if (s4Key && caches.stage4Cache.has(s4Key)) {
+        const hit = caches.stage4Cache.get(s4Key);
+        return {
+            hairlines: hit.hairlines.map(h => ({ ...h, pts: h.pts.slice() })),
+            shades: hit.shades.map(s => ({ ...s }))
+        };
+    }
+    const { fg2, W2, H2, S, maxU, roughPaper, juncHash, juncMaxR } = tier0;
     const ds = cfg.resampleStep, n = rec.pts.length;
     const sigPts = cfg.shadeWidthSigmaPx / ds;
     const wLS = gaussian1D(rec.wL, sigPts), wRS = gaussian1D(rec.wR, sigPts), WS = new Float64Array(n);
@@ -10067,12 +10497,20 @@ function detectShadeIntervalsAndSplit(rec, domSlantDeg, wHairBase, tier0, juncIn
             const td = (n - 1) - bl;
             ptsMaster = extendOpenShadeTip(td > 0 ? ptsMaster.slice(0, ptsMaster.length - td) : ptsMaster, true, fg2, W2, H2, S, ds, 18.0);
         }
-        const mf = fitPolylineMinimalG1(ptsMaster, cfg, [0, 0], {
-            detectCorners: true, maxErrOverride: mErr,
-            forcedCorners: rec.forcedCorners, suppressWindows: rec.suppressWindows
-        });
-        if (mf.beziers.length > 0) {
-            masterSegs = mf.beziers;
+        let mfBeziers = null;
+        const mKey = caches ? `${hashPtsExact(ptsMaster)}|${mErr}|${cwHash}` : null;
+        if (mKey && caches.stage4MasterCache.has(mKey)) {
+            mfBeziers = caches.stage4MasterCache.get(mKey);
+        } else {
+            const mf = fitPolylineMinimalG1(ptsMaster, cfg, [0, 0], {
+                detectCorners: true, maxErrOverride: mErr,
+                forcedCorners: rec.forcedCorners, suppressWindows: rec.suppressWindows
+            });
+            mfBeziers = mf.beziers;
+            if (mKey) lruSet(caches.stage4MasterCache, mKey, mfBeziers, 2048);
+        }
+        if (mfBeziers.length > 0) {
+            masterSegs = mfBeziers;
             const qPts = [];
             for (let idx = 0; idx < merged.length; idx++) {
                 qPts.push((idx === 0 && extStart) ? ptsMaster[0] : pts[merged[idx][0]]);
@@ -10110,42 +10548,70 @@ function detectShadeIntervalsAndSplit(rec, domSlantDeg, wHairBase, tier0, juncIn
         }
         if (spineSegs.length === 0) { cursor = b; if (locB) cursorLoc = locB; prevTOut = null; continue; }
 
-        const { C, T: Tc, N: Nc } = sampleBezierChainWithFrame(spineSegs, ds);
-        tSplit = Tc[0].slice(); tMerge = Tc[Tc.length - 1].slice();
-        const m = C.length, cp = chordParam(C), u = cp.u, arcLen = Math.max(cp.arcLen, 1.0);
-        const ed = measureSignedEdgesFromSpine(C, Nc, fg2, W2, H2, S, cfg.shadeEdgeThrRatio, maxU);
-        const obsL = ed.dLeft, obsR = ed.dRight, cleanL = ed.cleanL, cleanR = ed.cleanR;
+        const spKey = caches ? hashBeziersExact(spineSegs) : null;
+        let spData = (spKey && caches.stage4SpineCache.has(spKey)) ? caches.stage4SpineCache.get(spKey) : null;
+        if (!spData) {
+            const { C, T: Tc, N: Nc } = sampleBezierChainWithFrame(spineSegs, ds);
+            const m = C.length, cp = chordParam(C), u = cp.u, arcLen = Math.max(cp.arcLen, 1.0);
+            const ed = measureSignedEdgesFromSpine(C, Nc, fg2, W2, H2, S, cfg.shadeEdgeThrRatio, maxU);
+            const obsL = ed.dLeft, obsR = ed.dRight, cleanL = ed.cleanL, cleanR = ed.cleanR;
 
-        const nearJ = new Uint8Array(m);
-        if (juncInfo && juncInfo.length > 0) {
-            for (let i = 0; i < m; i++) {
-                const px = C[i][0], py = C[i][1];
-                for (let j = 0; j < juncInfo.length; j++) { const r = Math.min(juncInfo[j][2], 8.5), dx = px - juncInfo[j][0], dy = py - juncInfo[j][1]; if (dx * dx + dy * dy < r * r) { nearJ[i] = 1; break; } }
+            const nearJ = new Uint8Array(m);
+            if (juncInfo && juncInfo.length > 0) {
+                if (juncHash && juncMaxR > 0) {
+                    const qR = Math.min(juncMaxR, 8.5);
+                    for (let i = 0; i < m; i++) {
+                        const px = C[i][0], py = C[i][1], hits = juncHash.queryRadius(px, py, qR);
+                        for (let k = 0; k < hits.length; k++) {
+                            const ji = juncInfo[hits[k]], r = Math.min(ji[2], 8.5), dx = px - ji[0], dy = py - ji[1];
+                            if (dx * dx + dy * dy < r * r) { nearJ[i] = 1; break; }
+                        }
+                    }
+                } else {
+                    for (let i = 0; i < m; i++) {
+                        const px = C[i][0], py = C[i][1];
+                        for (let j = 0; j < juncInfo.length; j++) { const r = Math.min(juncInfo[j][2], 8.5), dx = px - juncInfo[j][0], dy = py - juncInfo[j][1]; if (dx * dx + dy * dy < r * r) { nearJ[i] = 1; break; } }
+                    }
+                }
             }
+            let mw = Math.max(5, Math.round(12.0 / ds) | 1); mw = Math.min(mw, m % 2 === 1 ? m : Math.max(1, m - 1));
+            const medL = medianFilter1D(obsL, mw), medR = medianFilter1D(obsR, mw);
+            const valL = new Uint8Array(m), valR = new Uint8Array(m); let cL = 0, cR = 0;
+            for (let i = 0; i < m; i++) {
+                const spL = nearJ[i] && (obsL[i] > medL[i] + 1.25 || obsL[i] < medL[i] - 1.5);
+                const spR = nearJ[i] && (obsR[i] > medR[i] + 1.25 || obsR[i] < medR[i] - 1.5);
+                if (cleanL[i] && !spL && obsL[i] < edgeCap) { valL[i] = 1; cL++; }
+                if (cleanR[i] && !spR && obsR[i] < edgeCap) { valR[i] = 1; cR++; }
+            }
+            if (cL < Math.max(6, Math.floor(0.25 * m))) { cL = 0; for (let i = 0; i < m; i++) { const spL = nearJ[i] && (obsL[i] > medL[i] + 1.25 || obsL[i] < medL[i] - 1.5); valL[i] = (!spL && obsL[i] < edgeCap) ? 1 : 0; cL += valL[i]; } }
+            if (cR < Math.max(6, Math.floor(0.25 * m))) { cR = 0; for (let i = 0; i < m; i++) { const spR = nearJ[i] && (obsR[i] > medR[i] + 1.25 || obsR[i] < medR[i] - 1.5); valR[i] = (!spR && obsR[i] < edgeCap) ? 1 : 0; cR += valR[i]; } }
+            if (cL < 4) valL.fill(1); if (cR < 4) valR.fill(1);
+            const midI = [];
+            for (let i = 0; i < m; i++) if (u[i] >= 0.25 && u[i] <= 0.75) midI.push(bilinearSample(fg2, W2, H2, C[i][0] * S, C[i][1] * S));
+            const medIMid = medianArray(midI), chLen = Math.max(hypot(C[m - 1][0] - C[0][0], C[m - 1][1] - C[0][1]), 1e-3);
+            let chAng = Math.atan2(C[m - 1][1] - C[0][1], C[m - 1][0] - C[0][0]) * RAD2DEG; chAng = ((chAng % 180) + 180) % 180;
+            spData = { C, t0: Tc[0].slice(), t1: Tc[Tc.length - 1].slice(), Nc, m, u, arcLen, obsL, obsR, valL, valR, medIMid, chLen, chAng };
+            if (spKey) lruSet(caches.stage4SpineCache, spKey, spData, 2048);
         }
-        let mw = Math.max(5, Math.round(12.0 / ds) | 1); mw = Math.min(mw, m % 2 === 1 ? m : Math.max(1, m - 1));
-        const medL = medianFilter1D(obsL, mw), medR = medianFilter1D(obsR, mw);
-        const valL = new Uint8Array(m), valR = new Uint8Array(m); let cL = 0, cR = 0;
-        for (let i = 0; i < m; i++) {
-            const spL = nearJ[i] && (obsL[i] > medL[i] + 1.25 || obsL[i] < medL[i] - 1.5);
-            const spR = nearJ[i] && (obsR[i] > medR[i] + 1.25 || obsR[i] < medR[i] - 1.5);
-            if (cleanL[i] && !spL && obsL[i] < edgeCap) { valL[i] = 1; cL++; }
-            if (cleanR[i] && !spR && obsR[i] < edgeCap) { valR[i] = 1; cR++; }
-        }
-        if (cL < Math.max(6, Math.floor(0.25 * m))) { cL = 0; for (let i = 0; i < m; i++) { const spL = nearJ[i] && (obsL[i] > medL[i] + 1.25 || obsL[i] < medL[i] - 1.5); valL[i] = (!spL && obsL[i] < edgeCap) ? 1 : 0; cL += valL[i]; } }
-        if (cR < Math.max(6, Math.floor(0.25 * m))) { cR = 0; for (let i = 0; i < m; i++) { const spR = nearJ[i] && (obsR[i] > medR[i] + 1.25 || obsR[i] < medR[i] - 1.5); valR[i] = (!spR && obsR[i] < edgeCap) ? 1 : 0; cR += valR[i]; } }
-        if (cL < 4) valL.fill(1); if (cR < 4) valR.fill(1);
+        const { C, Nc, m, u, arcLen, obsL, obsR, valL, valR, medIMid, chLen, chAng } = spData;
+        tSplit = spData.t0.slice(); tMerge = spData.t1.slice();
 
         // Pure v25 adaptive tip feathering: C1-feathers linked/tapered tips, keeps blunt/free tips slope-free!
         const featherS = !!(hasBefore || (obsL[0] + obsR[0] < Math.max(2.2, wHairBase * 1.05)));
         const featherE = !!(hasAfter || (obsL[m - 1] + obsR[m - 1] < Math.max(2.2, wHairBase * 1.05)));
-        const fitWL = fitUnbiasedTineOffsetSpline(u, obsL, valL, arcLen, cfg, featherS, featherE);
-        const fitWR = fitUnbiasedTineOffsetSpline(u, obsR, valR, arcLen, cfg, featherS, featherE);
-
-        let maxWSh = 0; const midI = [];
-        for (let i = 0; i < m; i++) { const tw = fitWL[i] + fitWR[i]; if (tw > maxWSh) maxWSh = tw; if (u[i] >= 0.25 && u[i] <= 0.75) midI.push(bilinearSample(fg2, W2, H2, C[i][0] * S, C[i][1] * S)); }
-        const medIMid = medianArray(midI), chLen = Math.max(hypot(C[m - 1][0] - C[0][0], C[m - 1][1] - C[0][1]), 1e-3);
-        let chAng = Math.atan2(C[m - 1][1] - C[0][1], C[m - 1][0] - C[0][0]) * RAD2DEG; chAng = ((chAng % 180) + 180) % 180;
+        const splKey = spKey ? `${spKey}|${featherS ? 1 : 0}|${featherE ? 1 : 0}` : null;
+        let splData = (splKey && caches.stage4SplineCache.has(splKey)) ? caches.stage4SplineCache.get(splKey) : null;
+        if (!splData) {
+            const fitWL = fitUnbiasedTineOffsetSpline(u, obsL, valL, arcLen, cfg, featherS, featherE);
+            const fitWR = fitUnbiasedTineOffsetSpline(u, obsR, valR, arcLen, cfg, featherS, featherE);
+            let maxWSh = 0;
+            for (let i = 0; i < m; i++) { const tw = fitWL[i] + fitWR[i]; if (tw > maxWSh) maxWSh = tw; }
+            const leftPts = C.map((p, i) => [p[0] - fitWL[i] * Nc[i][0], p[1] - fitWL[i] * Nc[i][1]]);
+            const rightPts = C.map((p, i) => [p[0] + fitWR[i] * Nc[i][0], p[1] + fitWR[i] * Nc[i][1]]);
+            splData = { maxWSh, leftPts, rightPts };
+            if (splKey) lruSet(caches.stage4SplineCache, splKey, splData, 2048);
+        }
+        const { maxWSh, leftPts, rightPts } = splData;
         const rejectAuto = !isUserSh && ((medIMid < 0.42 || (medIMid < 0.56 && maxWSh < wHigh * 1.45)) || (arcLen / chLen > 2.35 && maxWSh < 10.0) || ((chAng < 15 || chAng > 165) && maxWSh < wHigh * 1.48));
         if (rejectAuto) {
             if (hairlines.length > 0 && hairlines[hairlines.length - 1].linkedEnd && hypot(hairlines[hairlines.length - 1].pts[hairlines[hairlines.length - 1].pts.length - 1][0] - pts[a][0], hairlines[hairlines.length - 1].pts[hairlines[hairlines.length - 1].pts.length - 1][1] - pts[a][1]) < 1.5) {
@@ -10156,8 +10622,6 @@ function detectShadeIntervalsAndSplit(rec, domSlantDeg, wHairBase, tier0, juncIn
             }
             cursor = b; if (locB) cursorLoc = locB; prevTOut = null; continue;
         }
-        const leftPts = C.map((p, i) => [p[0] - fitWL[i] * Nc[i][0], p[1] - fitWL[i] * Nc[i][1]]);
-        const rightPts = C.map((p, i) => [p[0] + fitWR[i] * Nc[i][0], p[1] + fitWR[i] * Nc[i][1]]);
         shades.push({
             spineSegs, spinePts: C, left: leftPts, right: rightPts, tSplit, tMerge,
             linkedStart: hasBefore, linkedEnd: hasAfter, obsWL: obsL, obsWR: obsR, validL: valL, validR: valR,
@@ -10177,6 +10641,12 @@ function detectShadeIntervalsAndSplit(rec, domSlantDeg, wHairBase, tier0, juncIn
             });
         }
     }
+    if (s4Key) {
+        lruSet(caches.stage4Cache, s4Key, {
+            hairlines: hairlines.map(h => ({ ...h, pts: h.pts.slice() })),
+            shades: shades.map(s => ({ ...s }))
+        }, 2048);
+    }
     return { hairlines, shades };
 }
 
@@ -10185,6 +10655,21 @@ function stage4BLinkShadeTips(allHairs, allShades, tier0, cfg, breakZones = null
     if (!allHairs.length || !allShades.length) return;
     const { fg2Raw, ridge2, W2, H2, S } = tier0;
     const maxDist = 22.0;
+    const hEnds = [], hHash = new SpatialHash2D(maxDist);
+    for (let hi = 0; hi < allHairs.length; hi++) {
+        const hItem = allHairs[hi], hPts = hItem.pts; if (hPts.length < 4) continue;
+        if (!hItem.linkedStart) {
+            const pH = hPts[0];
+            hHash.add(pH[0], pH[1], hEnds.length);
+            hEnds.push({ hi, isHEnd: false, pH, tHOut: estimateTerminalDirCurv(hPts, false, 7.0).tOut });
+        }
+        if (!hItem.linkedEnd) {
+            const pH = hPts[hPts.length - 1];
+            hHash.add(pH[0], pH[1], hEnds.length);
+            hEnds.push({ hi, isHEnd: true, pH, tHOut: estimateTerminalDirCurv(hPts, true, 7.0).tOut });
+        }
+    }
+    if (hEnds.length === 0) return;
     const cands = [];
     for (let si = 0; si < allShades.length; si++) {
         const sh = allShades[si];
@@ -10192,14 +10677,11 @@ function stage4BLinkShadeTips(allHairs, allShades, tier0, cfg, breakZones = null
             if (isShEnd ? sh.linkedEnd : sh.linkedStart) continue;
             const pSh = isShEnd ? sh.spinePts[sh.spinePts.length - 1] : sh.spinePts[0];
             const tShOut = isShEnd ? sh.tMerge : [-sh.tSplit[0], -sh.tSplit[1]];
-            for (let hi = 0; hi < allHairs.length; hi++) {
-                const hItem = allHairs[hi], hPts = hItem.pts; if (hPts.length < 4) continue;
-                for (const isHEnd of [false, true]) {
-                    if (isHEnd ? hItem.linkedEnd : hItem.linkedStart) continue;
-                    const pH = isHEnd ? hPts[hPts.length - 1] : hPts[0];
+            const hits = hHash.queryRadius(pSh[0], pSh[1], maxDist);
+            for (let hk = 0; hk < hits.length; hk++) {
+                    const { hi, isHEnd, pH, tHOut } = hEnds[hits[hk]];
                     const vx = pSh[0] - pH[0], vy = pSh[1] - pH[1], dist = hypot(vx, vy);
                     if (dist > maxDist) continue;
-                    const tHOut = estimateTerminalDirCurv(hPts, isHEnd, 7.0).tOut;
                     if (dist < 1.2) {
                         if (breakZones && breakZones.length > 0 && segIntersectsBreakZones(pH[0], pH[1], pSh[0], pSh[1], breakZones)) continue;
                         const cTan = -(tHOut[0] * tShOut[0] + tHOut[1] * tShOut[1]);
@@ -10238,11 +10720,10 @@ function stage4BLinkShadeTips(allHairs, allShades, tier0, cfg, breakZones = null
                     if (dist > 3.5 && mF < 0.032 && mR < 0.10) continue;
                     if (isHairpin && !isSmooth && mF < 0.032 && mR < 0.12) continue;
                     cands.push({ sc: dist + (2 - cH - cSh) * (isSmooth ? 8.0 : 14.0) - 5.0 * mF - 10.0 * mR, si, isShEnd, hi, isHEnd, br });
-                }
             }
         }
     }
-    cands.sort((a, b) => a.sc - b.sc);
+    cands.sort((a, b) => (a.sc - b.sc) || (a.si - b.si) || ((a.isShEnd ? 1 : 0) - (b.isShEnd ? 1 : 0)) || (a.hi - b.hi) || ((a.isHEnd ? 1 : 0) - (b.isHEnd ? 1 : 0)));
     const usedSh = new Set(), usedH = new Set();
     for (const { si, isShEnd, hi, isHEnd, br } of cands) {
         const sk = `${si}_${isShEnd ? 1 : 0}`, hk = `${hi}_${isHEnd ? 1 : 0}`;
@@ -10359,26 +10840,40 @@ function solveDocIncremental(docId, jobId, params) {
     let t1Hits = 0, t1Computed = 0;
     const guidedObjs = [];
     const guidedHashes = [];
+    const activeBaseKeys = [];
     for (let i = 0; i < canonEntries.length; i++) {
         const { stroke: st, canonKey } = canonEntries[i];
-        const sig = fnv1aHash(`${searchR.toFixed(2)}|${breaksHash}|${canonKey}`);
-        guidedHashes.push(sig);
-        let cached = entry.guidedStrokeCache.get(sig);
-        if (cached) { t1Hits++; }
-        else {
+        const baseKey = fnv1aHash(`${searchR.toFixed(2)}|${canonKey}`);
+        activeBaseKeys.push(baseKey);
+        const recCached = entry.guidedStrokeCache.get(baseKey);
+        let hitObj = undefined, localBreakSig = '0';
+        if (recCached) {
+            const curLocalBreaks = filterBreakZonesByBox(breakZones, recCached.exploredBox[0], recCached.exploredBox[1], recCached.exploredBox[2], recCached.exploredBox[3]);
+            const curSig = breakZonesSig(curLocalBreaks);
+            if (curSig === recCached.localBreakSig) {
+                hitObj = recCached.obj;
+                localBreakSig = curSig;
+                t1Hits++;
+            }
+        }
+        if (hitObj === undefined) {
             t1Computed++;
             progress(20 + Math.min(35, t1Computed * 10), `Tier 1 (Incremental): Routing guided stroke #${i + 1} on v25 skeleton graph...`);
-            cached = traceSingleGuidedStroke(st, tier0, searchR, breakZones);
-            entry.guidedStrokeCache.set(sig, cached);
+            const exploredBox = [Infinity, Infinity, -Infinity, -Infinity];
+            hitObj = traceSingleGuidedStroke(st, tier0, searchR, breakZones, exploredBox);
+            const curLocalBreaks = filterBreakZonesByBox(breakZones, exploredBox[0], exploredBox[1], exploredBox[2], exploredBox[3]);
+            localBreakSig = breakZonesSig(curLocalBreaks);
+            entry.guidedStrokeCache.set(baseKey, { obj: hitObj, exploredBox, localBreakSig });
         }
-        if (cached) guidedObjs.push(cached);
+        guidedHashes.push(`${baseKey}_${localBreakSig}`);
+        if (hitObj) guidedObjs.push(hitObj);
     }
     if (entry.guidedStrokeCache.size > 128) {
-        const activeSet = new Set(guidedHashes);
+        const activeSet = new Set(activeBaseKeys);
         for (const k of entry.guidedStrokeCache.keys()) if (!activeSet.has(k)) entry.guidedStrokeCache.delete(k);
     }
 
-    // --- TIER 2: Merge + v25 Stage 3C/3D/3E Bridging + Width Profiling ---
+    // --- TIER 2: Merge + v25 Stage 3C/3D/3E Bridging (Exact SE(2) Pair Memoization) + Exact Per-Stroke Width Cache ---
     const t2Key = `${solveMode}|${searchR.toFixed(2)}|${breaksHash}|${guidedHashes.join(',')}`;
     let t2 = entry.tier2Cache;
     if (!t2 || t2.key !== t2Key) {
@@ -10390,19 +10885,38 @@ function solveDocIncremental(docId, jobId, params) {
         const mergedPreSnap = (solveMode === 'guide_only')
             ? guidedCarved
             : mergeGuidedWithAutoBaseline(baseCarved, guidedCarved, guideTolW);
-        const bridged = applyEndpointSnapBridging(mergedPreSnap, tier0, cfg, breakZones);
+        const bridged = applyEndpointSnapBridging(mergedPreSnap, tier0, cfg, breakZones, entry.se2GeoCache);
 
         progress(70, `Tier 2: Profiling stroke widths & estimating slant (${bridged.length} strokes)...`);
         const records = [];
         for (const st of bridged) {
-            const res = resamplePolylineWithAux(st.pts, st.bridgeMask, st.priorMode, cfg.resampleStep);
-            if (res.pts.length < 4) continue;
-            const closed = !!(st.closed || hypot(res.pts[0][0] - res.pts[res.pts.length - 1][0], res.pts[0][1] - res.pts[res.pts.length - 1][1]) < 1.5);
-            const { T, N } = smoothTangentsNormals(res.pts, closed, 5.0, cfg.resampleStep);
-            const wp = profileStrokeWidths(res.pts, res.mask, N, tier0.fg2, tier0.W2, tier0.H2, entry.junctionInfo, cfg, tier0.maxU);
+            if (!st.pts || st.pts.length < 2) continue;
+            const geomKey = hashStrokeGeomExact(st);
+            let prof = entry.profileCache.get(geomKey);
+            if (!prof || !strokeGeomEquals(prof, st)) {
+                const res = resamplePolylineWithAux(st.pts, st.bridgeMask, st.priorMode, cfg.resampleStep);
+                if (res.pts.length < 4) {
+                    prof = {
+                        tooShort: true, srcClosed: !!st.closed,
+                        srcPts: st.pts.map(p => [p[0], p[1]]), srcMask: Uint8Array.from(st.bridgeMask), srcPrior: Int8Array.from(st.priorMode)
+                    };
+                } else {
+                    const closed = !!(st.closed || hypot(res.pts[0][0] - res.pts[res.pts.length - 1][0], res.pts[0][1] - res.pts[res.pts.length - 1][1]) < 1.5);
+                    const { T, N } = smoothTangentsNormals(res.pts, closed, 5.0, cfg.resampleStep);
+                    const wp = profileStrokeWidths(res.pts, res.mask, N, tier0.fg2, tier0.W2, tier0.H2, entry.junctionInfo, cfg, tier0.maxU, tier0.juncHash, tier0.juncMaxR);
+                    prof = {
+                        tooShort: false, geomKey, srcClosed: !!st.closed,
+                        srcPts: st.pts.map(p => [p[0], p[1]]), srcMask: Uint8Array.from(st.bridgeMask), srcPrior: Int8Array.from(st.priorMode),
+                        pts: res.pts, closed, T, N, wL: wp.wL, wR: wp.wR, uPeak: wp.uPeak, masked: wp.masked, priorMode: res.prior
+                    };
+                }
+                lruSet(entry.profileCache, geomKey, prof, 2048);
+            }
+            if (prof.tooShort) continue;
             records.push({
-                pts: res.pts, closed, T, N, wL: wp.wL, wR: wp.wR, uPeak: wp.uPeak, masked: wp.masked,
-                priorMode: res.prior, forcedCorners: st.forcedCorners || [], suppressWindows: st.suppressWindows || []
+                geomKey: prof.geomKey, pts: prof.pts, closed: prof.closed, T: prof.T, N: prof.N,
+                wL: prof.wL, wR: prof.wR, uPeak: prof.uPeak, masked: prof.masked, priorMode: prof.priorMode,
+                forcedCorners: st.forcedCorners || [], suppressWindows: st.suppressWindows || []
             });
         }
         let wHairBase, domSlant;
@@ -10419,11 +10933,11 @@ function solveDocIncremental(docId, jobId, params) {
         progress(72, 'Tier 2: Cache hit! Jumping directly to Stage 4/5 curve optimization...');
     }
 
-    // --- TIER 3: Stage 4 (Master-Stroke Fairing + Shade Splines) + Stage 4B + Stage 5 (DP/LM Bezier) ---
+    // --- TIER 3: Stage 4 (Exact 2-Level Cached Fairing & B-Splines) + Stage 4B + Stage 5 (Exact Curve Fit Cache) ---
     progress(80, 'Tier 3: Stage 4 shade-hairline splitting & exact B-spline width fitting...');
     const allHairs = [], allShades = [];
     for (const rec of t2.records) {
-        const sp = detectShadeIntervalsAndSplit(rec, t2.domSlant, t2.wHairBase, tier0, entry.junctionInfo, cfg, fitErrWork);
+        const sp = detectShadeIntervalsAndSplit(rec, t2.domSlant, t2.wHairBase, tier0, entry.junctionInfo, cfg, fitErrWork, entry);
         for (const h of sp.hairlines) allHairs.push(h);
         for (const s of sp.shades) allShades.push(s);
     }
@@ -10461,30 +10975,49 @@ function solveDocIncremental(docId, jobId, params) {
             }
             hPts = rChk;
         }
-        const fit = fitPolylineMinimalG1(hPts, cfg, offsetXY, {
-            detectCorners: true, maxErrOverride: fitErrWork,
-            clampTStart: hItem.tStart, clampTEnd: hItem.tEnd,
-            forcedCorners: hItem.forcedCorners, suppressWindows: hItem.suppressWindows
-        });
-        if (fit.beziers.length > 0) hairPaths.push(scaleChain(fit.beziers));
+        const tsStr = hItem.tStart ? `${hItem.tStart[0]},${hItem.tStart[1]}` : '';
+        const teStr = hItem.tEnd ? `${hItem.tEnd[0]},${hItem.tEnd[1]}` : '';
+        const hFitKey = `H|${hashPtsExact(hPts)}|${fitErrWork}|${tsStr}|${teStr}|${hashCornersAndWindows(hItem.forcedCorners, hItem.suppressWindows)}|${offsetXY[0]},${offsetXY[1]}`;
+        let hBeziers = entry.stage5FitCache.get(hFitKey);
+        if (!hBeziers) {
+            hBeziers = fitPolylineMinimalG1(hPts, cfg, offsetXY, {
+                detectCorners: true, maxErrOverride: fitErrWork,
+                clampTStart: hItem.tStart, clampTEnd: hItem.tEnd,
+                forcedCorners: hItem.forcedCorners, suppressWindows: hItem.suppressWindows
+            }).beziers;
+            lruSet(entry.stage5FitCache, hFitKey, hBeziers, 4096);
+        }
+        if (hBeziers.length > 0) hairPaths.push(scaleChain(hBeziers));
     }
 
     const shadePaths = [];
     for (const sh of allShades) {
         // Per-shade adaptive edge tolerance cap (<= 22% of max shade width) prevents thin shades from collapsing at high Curve Fit Error
         const shEdgeErr = Math.min(shadeEdgeErrWork, Math.max(0.20, 0.22 * (sh.maxWidth || 3.0)));
-        const lFit = fitPolylineMinimalG1(sh.left, cfg, offsetXY, {
-            detectCorners: false, maxErrOverride: shEdgeErr, applySmoothing: false,
-            clampTStart: sh.featherStart ? sh.tSplit : null,
-            clampTEnd: sh.featherEnd ? sh.tMerge : null
-        });
-        const rFit = fitPolylineMinimalG1(sh.right, cfg, offsetXY, {
-            detectCorners: false, maxErrOverride: shEdgeErr, applySmoothing: false,
-            clampTStart: sh.featherStart ? sh.tSplit : null,
-            clampTEnd: sh.featherEnd ? sh.tMerge : null
-        });
-        if (lFit.beziers.length > 0 && rFit.beziers.length > 0) {
-            const left = scaleChain(lFit.beziers), right = scaleChain(rFit.beziers);
+        const cTS = sh.featherStart ? sh.tSplit : null;
+        const cTE = sh.featherEnd ? sh.tMerge : null;
+        const sTStr = cTS ? `${cTS[0]},${cTS[1]}` : '';
+        const sEStr = cTE ? `${cTE[0]},${cTE[1]}` : '';
+        const lKey = `S|${hashPtsExact(sh.left)}|${shEdgeErr}|${sTStr}|${sEStr}|${offsetXY[0]},${offsetXY[1]}`;
+        let lBeziers = entry.stage5FitCache.get(lKey);
+        if (!lBeziers) {
+            lBeziers = fitPolylineMinimalG1(sh.left, cfg, offsetXY, {
+                detectCorners: false, maxErrOverride: shEdgeErr, applySmoothing: false,
+                clampTStart: cTS, clampTEnd: cTE
+            }).beziers;
+            lruSet(entry.stage5FitCache, lKey, lBeziers, 4096);
+        }
+        const rKey = `S|${hashPtsExact(sh.right)}|${shEdgeErr}|${sTStr}|${sEStr}|${offsetXY[0]},${offsetXY[1]}`;
+        let rBeziers = entry.stage5FitCache.get(rKey);
+        if (!rBeziers) {
+            rBeziers = fitPolylineMinimalG1(sh.right, cfg, offsetXY, {
+                detectCorners: false, maxErrOverride: shEdgeErr, applySmoothing: false,
+                clampTStart: cTS, clampTEnd: cTE
+            }).beziers;
+            lruSet(entry.stage5FitCache, rKey, rBeziers, 4096);
+        }
+        if (lBeziers.length > 0 && rBeziers.length > 0) {
+            const left = scaleChain(lBeziers), right = scaleChain(rBeziers);
             const pSp = [(sh.spinePts[0][0] + offsetXY[0]) * w2o, (sh.spinePts[0][1] + offsetXY[1]) * w2o];
             const pMg = [(sh.spinePts[sh.spinePts.length - 1][0] + offsetXY[0]) * w2o, (sh.spinePts[sh.spinePts.length - 1][1] + offsetXY[1]) * w2o];
             left[0][0] = pSp.slice(); right[0][0] = pSp.slice();
@@ -10520,6 +11053,14 @@ function runTier0ExtractionForDoc(docId, jobId, rgba, origW, origH, params) {
     progress(55, `Stage 3/5: Disentangling crossings & bowties (${edges.size} edges)...`);
     const { strokeObjs, junctionInfo } = disentangleCrossingsPreSnap(nodes, edges, nodeRadii, tier0.edt2, tier0.fg2Raw, tier0.ridge2, tier0.mask2, tier0.W2, tier0.H2, tier0.S, cfg);
 
+    const juncHash = new SpatialHash2D(12.0);
+    let juncMaxR = 0;
+    for (let j = 0; j < junctionInfo.length; j++) {
+        juncHash.add(junctionInfo[j][0], junctionInfo[j][1], j);
+        if (junctionInfo[j][2] > juncMaxR) juncMaxR = junctionInfo[j][2];
+    }
+    tier0.juncHash = juncHash;
+    tier0.juncMaxR = juncMaxR;
     tier0.skelGraph = buildSkelRoutingGraph(nodes, edges, nodeRadii, strokeObjs, tier0, 2.5);
     let autoMetrics = null;
     if (strokeObjs.length > 0) {
@@ -10529,7 +11070,7 @@ function runTier0ExtractionForDoc(docId, jobId, rgba, origW, origH, params) {
             if (res.pts.length < 4) continue;
             const closed = !!(st.closed || hypot(res.pts[0][0] - res.pts[res.pts.length - 1][0], res.pts[0][1] - res.pts[res.pts.length - 1][1]) < 1.5);
             const { T, N } = smoothTangentsNormals(res.pts, closed, 5.0, cfg.resampleStep);
-            const wp = profileStrokeWidths(res.pts, res.mask, N, tier0.fg2, tier0.W2, tier0.H2, junctionInfo, cfg, tier0.maxU);
+            const wp = profileStrokeWidths(res.pts, res.mask, N, tier0.fg2, tier0.W2, tier0.H2, junctionInfo, cfg, tier0.maxU, juncHash, juncMaxR);
             autoRecs.push({ pts: res.pts, closed, T, N, wL: wp.wL, wR: wp.wR, uPeak: wp.uPeak, masked: wp.masked });
         }
         if (autoRecs.length > 0) {
@@ -10541,7 +11082,11 @@ function runTier0ExtractionForDoc(docId, jobId, rgba, origW, origH, params) {
     docCache.set(docId, {
         rawRgba: rgba, origW, origH, tier0Key,
         tier0, cfg, baseAutoStrokes: strokeObjs, junctionInfo, autoMetrics,
-        guidedStrokeCache: new Map(), tier2Cache: null
+        guidedStrokeCache: new Map(), tier2Cache: null,
+        se2GeoCache: new Map(), profileCache: new Map(),
+        stage4Cache: new Map(), stage4MasterCache: new Map(),
+        stage4SpineCache: new Map(), stage4SplineCache: new Map(),
+        stage5FitCache: new Map()
     });
     const initMs = Math.round(performance.now() - t0);
     progress(60, `Tier 0 cached (${initMs} ms, ${tier0.W}x${tier0.H}, ${strokeObjs.length} base strokes). Running curve fit...`);
